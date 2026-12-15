@@ -93,7 +93,8 @@ jobs:
       # Remove the old cached augurs libraries before rebuilding so that there is
       # only one augurs library present.
       - name: Remove old cached augurs libraries
-        run: rm -rf target/debug/deps/libaugurs*
+        # Cargo >= 1.100 keeps them in target/debug/build/<pkg>/<hash>; older versions in deps.
+        run: rm -rf target/debug/build/augurs* target/debug/deps/libaugurs*
       - name: Run cargo build
         run: cargo build
       - name: Run book tests

@@ -47,7 +47,7 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist -i 3.11 -i 3.12 -i 3.13 -i 3.14 -i pypy-3.11 --manifest-path crates/pyaugurs/Cargo.toml
+          args: --release --out dist -i 3.14 -i pypy-3.11 --manifest-path crates/pyaugurs/Cargo.toml
           manylinux: auto
       - name: Upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -79,7 +79,7 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist -i 3.11 -i 3.12 -i 3.13 -i 3.14 -i pypy-3.11 --manifest-path crates/pyaugurs/Cargo.toml
+          args: --release --out dist -i 3.14 -i pypy-3.11 --manifest-path crates/pyaugurs/Cargo.toml
           manylinux: musllinux_1_2
       - name: Upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -95,10 +95,10 @@ jobs:
         platform:
           - runner: windows-2022
             target: x64
-            interpreters: -i 3.11 -i 3.12 -i 3.13 -i 3.14
+            interpreters: -i 3.14
           - runner: windows-2022
             target: x86
-            interpreters: -i 3.11 -i 3.12 -i 3.13
+            interpreters: -i 3.13
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -138,7 +138,7 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist -i 3.11 -i 3.12 -i 3.13 -i 3.14 -i pypy-3.11 --manifest-path crates/pyaugurs/Cargo.toml
+          args: --release --out dist -i 3.14 -i pypy-3.11 --manifest-path crates/pyaugurs/Cargo.toml
       - name: Upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
