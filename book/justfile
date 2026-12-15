@@ -4,5 +4,7 @@ serve:
 build:
     mdbook build
 
+# Cargo >= 1.100 puts rlibs in target/debug/build/<pkg>/<hash>/out instead of
+# target/debug/deps, so pass every such directory (plus deps, for older toolchains).
 test:
-    mdbook test -L ../target/debug/deps
+    mdbook test $(for d in ../target/debug/deps ../target/debug/build/*/*/out; do [ -d "$d" ] && printf -- '-L %s ' "$d"; done)
