@@ -167,6 +167,8 @@ jobs:
     runs-on: ubuntu-latest
     if: "startsWith(github.ref, 'refs/tags/pyaugurs-')"
     needs: [linux, musllinux, windows, macos, sdist]
+    # Named in the PyPI trusted publisher config; restricted to `pyaugurs-v*` tags.
+    environment: pypi
     permissions:
       # Used to sign the release artifacts and for PyPI trusted publishing
       id-token: write

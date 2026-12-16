@@ -13,6 +13,8 @@ jobs:
     name: Release-plz release
     runs-on: ubuntu-latest
     if: ${{ github.repository_owner == 'grafana' }}
+    # Named in the crates.io trusted publisher config; restricted to `main`.
+    environment: crates-io
     permissions:
       # Required for crates.io trusted publishing and to mint the App token.
       id-token: write
