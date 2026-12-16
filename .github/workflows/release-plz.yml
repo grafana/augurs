@@ -13,8 +13,10 @@ jobs:
     name: Release-plz release
     runs-on: ubuntu-latest
     if: ${{ github.repository_owner == 'grafana' }}
+    # Named in the crates.io trusted publisher config; restricted to `main`.
+    environment: crates-io
     permissions:
-      # Required to get secrets from Vault.
+      # Required for crates.io trusted publishing and to mint the App token.
       id-token: write
       contents: write
     steps:
@@ -28,22 +30,19 @@ jobs:
         with:
           toolchain: stable
 
-      - id: get-secrets
-        uses: grafana/shared-workflows/actions/get-vault-secrets@2f1ddaf3ce1aa677356243d0dd584be33cfa35e3 # get-vault-secrets/v2.1
+      # An App token rather than the default GITHUB_TOKEN, because PRs opened
+      # with the default token don't trigger CI on the release PR.
+      - id: get-github-token
+        uses: grafana/shared-workflows/actions/create-github-app-token@5bbb526b1728ca57fbe1750c4c27ab6ab06171c2 # create-github-app-token/v1.0.0
         with:
-          # Secrets placed in the ci/repo/grafana/augurs/<path> path in Vault
-          repo_secrets: |
-            CARGO_REGISTRY_TOKEN=crates-io:api-token
-            GITHUB_TOKEN=github:token
+          github_app: grafana-augurs-release
 
       - name: Run release-plz
         uses: release-plz/action@b2baf303c463c223526d52a8a91b0777f052cf3f # v0.5.146
         env:
-          # get-vault-secrets v2 no longer exports secrets as environment
-          # variables, so they must be passed explicitly to the steps needing
-          # them. See https://github.com/grafana/shared-workflows/releases/tag/get-vault-secrets%2Fv2.0.0
-          CARGO_REGISTRY_TOKEN: ${{ fromJSON(steps.get-secrets.outputs.secrets).CARGO_REGISTRY_TOKEN }}
-          GITHUB_TOKEN: ${{ fromJSON(steps.get-secrets.outputs.secrets).GITHUB_TOKEN }}
+          # No CARGO_REGISTRY_TOKEN: release-plz uses crates.io trusted
+          # publishing (OIDC, via `id-token: write`) when it is unset.
+          GITHUB_TOKEN: ${{ steps.get-github-token.outputs.token }}
         with:
           command: release
 
@@ -52,7 +51,7 @@ jobs:
     name: Release-plz PR
     runs-on: ubuntu-latest
     permissions:
-      # Required to get secrets from Vault.
+      # Required to mint the App token.
       id-token: write
       contents: write
       pull-requests: write
@@ -70,21 +69,16 @@ jobs:
         with:
           toolchain: stable
 
-      - id: get-secrets
-        uses: grafana/shared-workflows/actions/get-vault-secrets@2f1ddaf3ce1aa677356243d0dd584be33cfa35e3 # get-vault-secrets/v2.1
+      # An App token rather than the default GITHUB_TOKEN, because PRs opened
+      # with the default token don't trigger CI on the release PR.
+      - id: get-github-token
+        uses: grafana/shared-workflows/actions/create-github-app-token@5bbb526b1728ca57fbe1750c4c27ab6ab06171c2 # create-github-app-token/v1.0.0
         with:
-          # Secrets placed in the ci/repo/grafana/augurs/<path> path in Vault
-          repo_secrets: |
-            CARGO_REGISTRY_TOKEN=crates-io:api-token
-            GITHUB_TOKEN=github:token
+          github_app: grafana-augurs-release
 
       - name: Run release-plz
         uses: release-plz/action@b2baf303c463c223526d52a8a91b0777f052cf3f # v0.5.146
         env:
-          # get-vault-secrets v2 no longer exports secrets as environment
-          # variables, so they must be passed explicitly to the steps needing
-          # them. See https://github.com/grafana/shared-workflows/releases/tag/get-vault-secrets%2Fv2.0.0
-          CARGO_REGISTRY_TOKEN: ${{ fromJSON(steps.get-secrets.outputs.secrets).CARGO_REGISTRY_TOKEN }}
-          GITHUB_TOKEN: ${{ fromJSON(steps.get-secrets.outputs.secrets).GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.get-github-token.outputs.token }}
         with:
           command: release-pr
