@@ -1,0 +1,4 @@
+# getrandom 0.3 (pulled in by dependencies still on rand 0.9) needs this cfg,
+# in addition to its `wasm_js` feature, to build for wasm32-unknown-unknown.
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"']

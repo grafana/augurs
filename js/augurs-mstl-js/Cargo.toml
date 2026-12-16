@@ -18,11 +18,12 @@ doctest = false
 test = false
 
 [dependencies]
+getrandom.workspace = true
+getrandom03.workspace = true
 augurs-core-js.workspace = true
 augurs-ets = { workspace = true, features = ["mstl"] }
 augurs-forecaster.workspace = true
 augurs-mstl.workspace = true
-getrandom.workspace = true
 serde.workspace = true
 serde-wasm-bindgen.workspace = true
 tsify-next.workspace = true

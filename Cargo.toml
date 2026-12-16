@@ -44,18 +44,22 @@ augurs-testing = { path = "crates/augurs-testing" }
 augurs-core-js = { path = "js/augurs-core-js" }
 
 anyhow = "1.0.103"
-argmin = "0.10.0"
+argmin = "0.11.0"
 bytemuck = "1.18.0"
 chrono = "0.4.38"
 distrs = "0.2.1"
-getrandom = { version = "0.2.10", features = ["js"] }
+# getrandom backs rand in wasm builds. 0.4 is used by rand 0.10; 0.3 by
+# dependencies still on rand 0.9 (changepoint, rv, argmin), and also needs the
+# `getrandom_backend` cfg set in .cargo/config.toml.
+getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 itertools = "0.15.0"
 js-sys = "0.3.64"
 num-traits = "0.2.19"
-rand = "0.8.6"
+rand = "0.10.0"
 roots = "0.0.8"
 serde = { version = "1.0.166", features = ["derive"] }
-statrs = "0.18.0"
+statrs = "0.19.0"
 serde_json = "1.0.157"
 serde-wasm-bindgen = "0.6.0"
 thiserror = "2.0.3"

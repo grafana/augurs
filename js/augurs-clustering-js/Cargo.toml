@@ -20,7 +20,6 @@ test = false
 [dependencies]
 augurs-core-js.workspace = true
 augurs-clustering.workspace = true
-getrandom.workspace = true
 js-sys.workspace = true
 serde.workspace = true
 serde-wasm-bindgen.workspace = true
