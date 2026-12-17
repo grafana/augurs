@@ -411,7 +411,6 @@ fn thd_nanmedian(x: &[f64], sort: bool) -> Result<f64, MADError> {
 #[cfg(test)]
 mod test {
     use itertools::Itertools;
-    use rv::prelude::*;
 
     use crate::{testing::flatten_intervals, MADDetector, OutlierDetector};
 
@@ -524,9 +523,18 @@ mod test {
     ];
 
     fn gen_multi_modal_data() -> Vec<f64> {
-        let mut rng = rand::thread_rng();
-        let lower = rv::dist::Uniform::new_unchecked(0., 100.).sample(100, &mut rng);
-        let upper = rv::dist::Uniform::new_unchecked(1000., 1100.).sample(100, &mut rng);
+        use rand::distr::{Distribution, Uniform};
+        let mut rng = rand::rng();
+        let lower = Uniform::new(0., 100.)
+            .unwrap()
+            .sample_iter(&mut rng)
+            .take(100)
+            .collect_vec();
+        let upper = Uniform::new(1000., 1100.)
+            .unwrap()
+            .sample_iter(&mut rng)
+            .take(100)
+            .collect_vec();
         lower.into_iter().interleave(upper).collect()
     }
 

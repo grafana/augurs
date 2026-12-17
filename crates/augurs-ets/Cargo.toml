@@ -17,7 +17,7 @@ itertools.workspace = true
 lstsq = "0.8.0"
 nalgebra = "0.35.0"
 rand.workspace = true
-rand_distr = "0.4.3"
+rand_distr = "0.6.0"
 roots.workspace = true
 serde = { workspace = true, optional = true, features = ["derive"] }
 thiserror.workspace = true

@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use augurs_outlier::{DbscanDetector, OutlierDetector};
 
@@ -30,7 +30,7 @@ fn generate(n_series: usize, n_timestamps: usize) -> Vec<Vec<f64>> {
             let outlying = series % 10 == 0;
             (0..n_timestamps)
                 .map(|i| {
-                    let noise: f64 = rng.gen_range(-0.2..0.2);
+                    let noise: f64 = rng.random_range(-0.2..0.2);
                     let drift = if outlying && (i / 20) % 3 == 0 {
                         50.0
                     } else {
