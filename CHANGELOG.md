@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `augurs-seasons` - [0.11.0](https://github.com/grafana/augurs/compare/augurs-seasons-v0.10.3...augurs-seasons-v0.11.0) - 2026-12-17
+
+### Other
+- update Cargo.toml dependencies
+
+## `augurs-prophet` - [0.11.0](https://github.com/grafana/augurs/compare/augurs-prophet-v0.10.3...augurs-prophet-v0.11.0) - 2026-12-17
+
+### Fixed
+- *(deps)* migrate to rand 0.10 ([#593](https://github.com/grafana/augurs/pull/593))
+
+## `augurs-outlier` - [0.11.0](https://github.com/grafana/augurs/compare/augurs-outlier-v0.10.3...augurs-outlier-v0.11.0) - 2026-12-17
+
+### Fixed
+- *(deps)* migrate to rand 0.10 ([#593](https://github.com/grafana/augurs/pull/593))
+
+## `augurs-forecaster` - [0.11.0](https://github.com/grafana/augurs/compare/augurs-forecaster-v0.10.3...augurs-forecaster-v0.11.0) - 2026-12-17
+
+### Other
+- update Cargo.toml dependencies
+
+## `augurs-ets` - [0.11.0](https://github.com/grafana/augurs/compare/augurs-ets-v0.10.3...augurs-ets-v0.11.0) - 2026-12-17
+
+### Fixed
+- *(deps)* migrate to rand 0.10 ([#593](https://github.com/grafana/augurs/pull/593))
+
+## `augurs-changepoint` - [0.11.0](https://github.com/grafana/augurs/compare/augurs-changepoint-v0.10.3...augurs-changepoint-v0.11.0) - 2026-12-17
+
+### Fixed
+- *(deps)* migrate to rand 0.10 ([#593](https://github.com/grafana/augurs/pull/593))
+
+### Other
+- *(changepoint)* [**breaking**] document importing priors via augurs_changepoint::dist ([#597](https://github.com/grafana/augurs/pull/597))
+
 ## `augurs` - [0.10.3](https://github.com/grafana/augurs/compare/augurs-v0.10.2...augurs-v0.10.3) - 2026-10-27
 
 ### Other
