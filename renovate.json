@@ -1,0 +1,80 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "ignorePresets": [
+    "github>grafana/grafana-renovate-config//presets/base",
+    "github>grafana/grafana-renovate-config//presets/automerge",
+    "github>grafana/grafana-renovate-config//presets/labels",
+    "github>grafana/grafana-renovate-config//presets/npm"
+  ],
+  "extends": [
+    "config:best-practices",
+    ":disableDependencyDashboard",
+    ":preserveSemverRanges",
+    "schedule:weekly"
+  ],
+  "minimumReleaseAge": "14 days",
+  "rebaseWhen": "conflicted",
+  "separateMajorMinor": true,
+  "packageRules": [
+    {
+      "description": "Group all non-major updates into a single PR",
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ],
+      "groupName": "all non-major dependencies"
+    },
+    {
+      "description": "Group wasmtime crates to avoid compile errors from version mismatches",
+      "matchManagers": [
+        "cargo"
+      ],
+      "groupName": "wasmtime",
+      "matchPackageNames": [
+        "/^wasmtime/"
+      ]
+    },
+    {
+      "description": "Group pyo3 and numpy: numpy releases in lockstep with pyo3",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "pyo3",
+        "numpy"
+      ],
+      "groupName": "pyo3"
+    },
+    {
+      "description": "Group nalgebra and lstsq: lstsq pins a specific nalgebra minor",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "nalgebra",
+        "lstsq"
+      ],
+      "groupName": "nalgebra"
+    },
+    {
+      "description": "Keep the getrandom03 alias on 0.3: dependencies still on rand 0.9 (changepoint, rv, argmin) need getrandom 0.3 with wasm_js for wasm builds. getrandom 0.4 is covered by the `getrandom` dependency.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchDepNames": [
+        "getrandom03"
+      ],
+      "allowedVersions": "<0.4"
+    },
+    {
+      "description": "Automerge patch-level updates",
+      "matchUpdateTypes": [
+        "patch",
+        "pin"
+      ],
+      "automerge": true
+    }
+  ]
+}
