@@ -4,6 +4,52 @@
 # See https://release-plz.ieni.dev/docs/extra/single-changelog#all-packages.
 changelog_path = "./CHANGELOG.md"
 
+# All published crates are released in lockstep, so a breaking change in one
+# (e.g. augurs-changepoint, re-exported by augurs) bumps them all.
+[[package]]
+name = "augurs"
+version_group = "augurs"
+
+[[package]]
+name = "augurs-changepoint"
+version_group = "augurs"
+
+[[package]]
+name = "augurs-core"
+version_group = "augurs"
+
+[[package]]
+name = "augurs-clustering"
+version_group = "augurs"
+
+[[package]]
+name = "augurs-dtw"
+version_group = "augurs"
+
+[[package]]
+name = "augurs-ets"
+version_group = "augurs"
+
+[[package]]
+name = "augurs-mstl"
+version_group = "augurs"
+
+[[package]]
+name = "augurs-forecaster"
+version_group = "augurs"
+
+[[package]]
+name = "augurs-outlier"
+version_group = "augurs"
+
+[[package]]
+name = "augurs-prophet"
+version_group = "augurs"
+
+[[package]]
+name = "augurs-seasons"
+version_group = "augurs"
+
 [changelog]
 body = """
 
