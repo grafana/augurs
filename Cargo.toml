@@ -52,7 +52,7 @@ distrs = "0.2.1"
 # dependencies still on rand 0.9 (changepoint, rv, argmin), and also needs the
 # `getrandom_backend` cfg set in .cargo/config.toml.
 getrandom = { version = "0.4", features = ["wasm_js"] }
-getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom03 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 itertools = "0.15.0"
 js-sys = "0.3.64"
 num-traits = "0.2.19"
