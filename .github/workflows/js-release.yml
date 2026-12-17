@@ -51,7 +51,7 @@ jobs:
           toolchain: nightly
           targets: wasm32-unknown-unknown
 
-      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just,wasm-pack
 
