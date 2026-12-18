@@ -35,7 +35,7 @@ use crate::optimizer::{
 /// given the trend, which is a small linear system. On long series that
 /// needs several times fewer iterations, where Stan often stops at its
 /// iteration limit, but it means L-BFGS takes different steps from Stan's
-/// for these models.
+/// for these models, and that the initial `beta` is not used.
 ///
 /// Results match Stan's closely but not exactly. L-BFGS amplifies rounding
 /// differences on Prophet's objective, whose Laplace prior on the changepoints
