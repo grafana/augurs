@@ -101,6 +101,8 @@ fn bench_optimizer<O: Optimizer + Clone>(c: &mut Criterion, name: &str, optimize
 
 fn fit(c: &mut Criterion) {
     bench_optimizer(c, "native", NativeOptimizer::new());
+    // Every fit after the first reuses the cached factorisation.
+    bench_optimizer(c, "native-cached", NativeOptimizer::with_cache());
     #[cfg(feature = "wasmstan")]
     bench_optimizer(
         c,
