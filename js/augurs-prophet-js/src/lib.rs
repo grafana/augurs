@@ -28,7 +28,8 @@ const OPTIMIZER_FUNCTION: &'static str = r#"
  *
  * The `@bsull/augurs-prophet-wasmstan` package provides an `optimizer` which
  * runs Stan compiled to WebAssembly instead, but it is deprecated, and will be
- * removed once the built-in optimizer supports sampling.
+ * removed in a future release. Unlike the built-in optimizer, it can't sample
+ * with MCMC (`mcmcSamples`).
  *
  * @param init - The initial parameters for the optimization.
  * @param data - JSON representation of the data for the optimization.
@@ -123,6 +124,7 @@ impl augurs_prophet::Optimizer for JsOptimizer {
 pub struct Prophet {
     inner: augurs_prophet::Prophet<Arc<dyn Optimizer>>,
     level: Option<f64>,
+    mcmc_samples: u32,
 }
 
 #[wasm_bindgen]
@@ -130,25 +132,41 @@ impl Prophet {
     /// Create a new Prophet model.
     #[wasm_bindgen(constructor)]
     pub fn new(opts: Option<Options>) -> Result<Prophet, JsError> {
+        let opts = opts.unwrap_or_default();
+        let mcmc_samples = opts.mcmc_samples.unwrap_or(0);
         let (optimizer, opts): (Arc<dyn Optimizer>, augurs_prophet::OptProphetOptions) =
-            opts.unwrap_or_default().try_into()?;
+            opts.try_into()?;
         let level = opts.interval_width.map(Into::into);
         Ok(Self {
             inner: augurs_prophet::Prophet::new(opts.into(), optimizer),
             level,
+            mcmc_samples,
         })
     }
 
     /// Fit the model to some training data.
+    ///
+    /// With `mcmcSamples`, this samples with MCMC, and `opts` is unused.
     #[wasm_bindgen]
     pub fn fit(
         &mut self,
         data: TrainingData,
         opts: Option<OptimizeOptions>,
     ) -> Result<(), JsError> {
+        let data = data.try_into()?;
+        if self.mcmc_samples > 0 {
+            // As in Prophet: 4 chains, each with half the samples as warmup.
+            let half = Some(self.mcmc_samples / 2);
+            let opts = augurs_prophet::SampleOpts {
+                warmup: half,
+                samples: half,
+                ..Default::default()
+            };
+            return Ok(self.inner.fit_mcmc(data, opts)?);
+        }
         Ok(self
             .inner
-            .fit(data.try_into()?, opts.map(Into::into).unwrap_or_default())?)
+            .fit(data, opts.map(Into::into).unwrap_or_default())?)
     }
 
     /// Predict using the model.
@@ -1179,14 +1197,23 @@ pub struct Options {
     #[tsify(optional)]
     pub changepoint_prior_scale: Option<f64>,
 
-    /// How to perform parameter estimation.
-    ///
-    /// When [`EstimationMode::Mle`] or [`EstimationMode::Map`]
-    /// are used then no MCMC samples are taken.
+    /// How to perform parameter estimation, unless `mcmcSamples` is set.
     ///
     /// Defaults to [`EstimationMode::Mle`].
     #[tsify(optional)]
     pub estimation: Option<EstimationMode>,
+
+    /// If positive, fit the model with MCMC sampling instead of optimizing
+    /// it, as Prophet does: 4 chains, each with `mcmcSamples / 2` warmup
+    /// iterations and `mcmcSamples / 2` draws. Then the seasonalities,
+    /// holidays and regressors get uncertainty intervals too.
+    ///
+    /// Only the built-in optimizer can sample. In WebAssembly the chains
+    /// run one after another.
+    ///
+    /// Defaults to `0`.
+    #[tsify(optional)]
+    pub mcmc_samples: Option<u32>,
 
     /// The width of the uncertainty intervals.
     ///
@@ -1383,11 +1410,7 @@ impl From<Scaling> for augurs_prophet::Scaling {
     }
 }
 
-/// How to do parameter estimation.
-///
-/// Note: for now, only MLE/MAP estimation is supported, i.e. there
-/// is no support for MCMC sampling. This will be added in the future!
-/// The enum will be marked as `non_exhaustive` until that point.
+/// How to do parameter estimation. For MCMC sampling, set `mcmcSamples`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default, Deserialize, Tsify)]
 #[serde(rename_all = "camelCase")]
 #[tsify(from_wasm_abi, type_prefix = "Prophet")]
@@ -1397,12 +1420,6 @@ pub enum EstimationMode {
     Mle,
     /// Use MAP estimation.
     Map,
-    // This is not yet implemented. We need to add a new `Sampler` trait and
-    // implement it, then handle the different number outputs when predicting,
-    // before this can be enabled.
-    // /// Do full Bayesian inference with the specified number of MCMC samples.
-    //
-    // Mcmc(u32),
 }
 
 impl From<EstimationMode> for augurs_prophet::EstimationMode {

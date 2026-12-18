@@ -170,6 +170,11 @@ impl<O> Prophet<O> {
         self.optimized.is_some()
     }
 
+    /// The MCMC draws, if the model was fit with [`Prophet::fit_mcmc`].
+    pub fn samples(&self) -> Option<&Samples> {
+        self.samples.as_ref()
+    }
+
     /// Predict using the Prophet model.
     ///
     /// # Errors

@@ -1,13 +1,11 @@
 //! Bindings for the Prophet model and its optimizer.
 
 use numpy::{
-    ndarray::{Array1, Axis},
+    ndarray::{Array1, Array2, Axis},
     AllowTypeChange, PyArrayLike1, PyArrayLike2, ToPyArray,
 };
 use pyo3::{
-    exceptions::{
-        PyImportError, PyKeyError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
-    },
+    exceptions::{PyImportError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
     types::{PyBool, PyDict, PyType},
 };
@@ -16,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, ffi::CStr, num::NonZeroU32};
 
 use augurs_prophet::{
-    optimizer::{Data, InitialParams, OptimizeOpts, OptimizedParams},
+    optimizer::{Data, InitialParams, OptimizeOpts, OptimizedParams, SampleOpts, Samples},
     Algorithm, Error, FeatureMode, FeaturePrediction, GrowthType, Holiday, HolidayOccurrence,
     NativeOptimizer, OptProphetOptions, Optimizer, PositiveFloat, PredictionData, Regressor,
     Scaling, Seasonality, SeasonalityOption, Standardize, TrainingData, TrendIndicator,
@@ -135,6 +133,52 @@ fn optimize(
     .map_err(PyRuntimeError::new_err)
 }
 
+/// Sample the model's parameters with MCMC.
+fn sample(
+    py: Python<'_>,
+    init: &InitialParams,
+    data: &Data,
+    opts: &SampleOpts,
+) -> PyResult<Samples> {
+    let samples = py
+        .detach(|| {
+            NativeOptimizer::new()
+                .sample(init, data, opts)
+                .map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    warn_of_problems(py, &samples)?;
+    Ok(samples)
+}
+
+/// Warn, as CmdStanPy does, of divergences and of draws that hit the
+/// maximum tree depth.
+fn warn_of_problems(py: Python<'_>, samples: &Samples) -> PyResult<()> {
+    let n = samples.len();
+    let mut warnings = Vec::new();
+    if samples.divergences > 0 {
+        warnings.push(format!(
+            "{} of {n} draws ended in a divergence. Increasing adapt_delta may help.",
+            samples.divergences
+        ));
+    }
+    if samples.max_treedepth_hits > 0 {
+        warnings.push(format!(
+            "{} of {n} draws hit the maximum tree depth. Increasing max_treedepth may help.",
+            samples.max_treedepth_hits
+        ));
+    }
+    if !warnings.is_empty() {
+        let logger = py
+            .import("logging")?
+            .call_method1("getLogger", ("augurs",))?;
+        for warning in warnings {
+            logger.call_method1("warning", (warning,))?;
+        }
+    }
+    Ok(())
+}
+
 fn item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
     dict.get_item(key)?
         .ok_or_else(|| PyKeyError::new_err(key.to_string()))
@@ -192,6 +236,40 @@ fn optimize_opts(func: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Opt
     Ok(opts)
 }
 
+/// Keyword arguments, in order.
+type Kwargs<'py> = Vec<(String, Bound<'py, PyAny>)>;
+
+/// Read the sampling options of CmdStanPy's `sample` that augurs supports,
+/// returning the others. `samples` is Prophet's `mcmc_samples`: as in
+/// Prophet, half are warmup and half are draws, in each of 4 chains.
+fn sample_opts<'py>(
+    samples: u32,
+    kwargs: Option<&Bound<'py, PyDict>>,
+) -> PyResult<(SampleOpts, Kwargs<'py>)> {
+    let mut opts = SampleOpts {
+        chains: Some(4),
+        warmup: Some(samples / 2),
+        samples: Some(samples / 2),
+        ..Default::default()
+    };
+    let mut rest = Vec::new();
+    for (key, value) in kwargs.into_iter().flatten() {
+        let key: String = key.extract()?;
+        if value.is_none() {
+            continue;
+        }
+        match key.as_str() {
+            "chains" => opts.chains = Some(value.extract()?),
+            "iter_warmup" => opts.warmup = Some(value.extract()?),
+            "seed" => opts.seed = Some(value.extract()?),
+            "adapt_delta" => opts.adapt_delta = Some(value.extract()?),
+            "max_treedepth" => opts.max_treedepth = Some(value.extract()?),
+            _ => rest.push((key, value)),
+        }
+    }
+    Ok((opts, rest))
+}
+
 /// The name the `prophet` package knows `ProphetBackend` by.
 const BACKEND_NAME: &str = "AUGURS";
 
@@ -207,6 +285,17 @@ const CMDSTANPY_ONLY_OPTIONS: [&str; 9] = [
     "refresh",
     "time_fmt",
     "timeout",
+];
+
+/// CmdStanPy's `sample` options that only affect how it runs or what it
+/// writes, which `ProphetBackend.sampling` ignores along with
+/// `CMDSTANPY_ONLY_OPTIONS`.
+const CMDSTANPY_ONLY_SAMPLE_OPTIONS: [&str; 5] = [
+    "parallel_chains",
+    "threads_per_chain",
+    "show_progress",
+    "force_one_process_per_chain",
+    "save_latent_dynamics",
 ];
 
 /// A Stan backend for the `prophet` package that fits models with augurs'
@@ -233,7 +322,8 @@ const CMDSTANPY_ONLY_OPTIONS: [&str; 9] = [
 ///
 /// Creating one calls `register_prophet_backend`, so that `cross_validation`
 /// and regressor models, which recreate the model by backend name, use it too.
-/// MCMC sampling (`mcmc_samples > 0`) isn't supported yet.
+/// With `mcmc_samples`, it samples with augurs' port of Stan's No-U-Turn
+/// sampler: see `sampling`.
 ///
 /// :param newton_fallback: whether to retry with Newton if L-BFGS fails.
 #[derive(Debug)]
@@ -358,21 +448,68 @@ impl ProphetBackend {
         Ok(out)
     }
 
-    /// MCMC sampling isn't supported yet.
+    /// Sample the Prophet model's parameters with MCMC, as Prophet's Stan
+    /// backends do when `mcmc_samples` is set. Like the CmdStanPy backend,
+    /// this runs 4 chains of `samples // 2` warmup and `samples // 2`
+    /// sampling iterations, all starting from `stan_init`.
     ///
-    /// :raises NotImplementedError: always.
+    /// It takes CmdStanPy's `chains`, `iter_warmup`, `seed`, `adapt_delta`,
+    /// `max_treedepth`, `inits` and `init` options. Options that only affect
+    /// how CmdStanPy runs or what it writes, such as `show_progress` and
+    /// `parallel_chains`, are ignored; chains always run in parallel.
+    ///
+    /// :return: `k`, `m` and `sigma_obs` with a value per draw, and `delta`
+    ///          and `beta` with a row per draw, like the CmdStanPy backend's.
+    /// :raises TypeError: for other options, such as `thin`.
+    /// :raises RuntimeError: if sampling fails.
     #[pyo3(signature = (stan_init, stan_data, samples, **kwargs))]
-    fn sampling(
+    fn sampling<'py>(
         &self,
-        stan_init: &Bound<'_, PyDict>,
-        stan_data: &Bound<'_, PyDict>,
-        samples: usize,
-        kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<()> {
-        let _ = (stan_init, stan_data, samples, kwargs);
-        Err(PyNotImplementedError::new_err(
-            "augurs doesn't support MCMC sampling yet, so mcmc_samples must be 0",
-        ))
+        py: Python<'py>,
+        stan_init: &Bound<'py, PyDict>,
+        stan_data: &Bound<'py, PyDict>,
+        samples: u32,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (opts, rest) = sample_opts(samples, kwargs)?;
+        let (mut inits, mut custom) = (None, None);
+        for (key, value) in rest {
+            match key.as_str() {
+                "inits" => inits = Some(value.cast_into::<PyDict>()?),
+                "init" => custom = Some(value),
+                // Prophet sets `iter_sampling` from `samples`, replacing any given.
+                "iter_sampling" => {}
+                k if CMDSTANPY_ONLY_OPTIONS.contains(&k)
+                    || CMDSTANPY_ONLY_SAMPLE_OPTIONS.contains(&k) => {}
+                _ => {
+                    return Err(PyTypeError::new_err(format!(
+                        "sampling() got an unsupported keyword argument '{key}'"
+                    )))
+                }
+            }
+        }
+        let init = match (inits, custom) {
+            (Some(inits), _) => inits,
+            (None, Some(custom)) => sanitize_custom_inits(py, stan_init, &custom)?,
+            (None, None) => stan_init.clone(),
+        };
+        let (init, data) = stan_inputs(&init, stan_data)?;
+        let samples = sample(py, &init, &data, &opts)?;
+
+        let rows = |rows: &[Vec<f64>], width: usize| -> PyResult<_> {
+            let flat = rows.iter().flatten().copied().collect();
+            let array = Array2::from_shape_vec((rows.len(), width), flat)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            Ok(array.to_pyarray(py))
+        };
+        let out = PyDict::new(py);
+        out.set_item("k", samples.k.to_pyarray(py))?;
+        out.set_item("m", samples.m.to_pyarray(py))?;
+        let sigma_obs: Vec<f64> = samples.sigma_obs.iter().map(|&s| *s).collect();
+        out.set_item("sigma_obs", sigma_obs.to_pyarray(py))?;
+        out.set_item("delta", rows(&samples.delta, data.S as usize)?)?;
+        out.set_item("beta", rows(&samples.beta, data.K as usize)?)?;
+        Ok(out)
     }
 
     fn __reduce__<'py>(slf: &Bound<'py, Self>) -> (Bound<'py, PyType>, (bool,)) {
@@ -451,7 +588,8 @@ pub fn register_prophet_backend(py: Python<'_>) -> PyResult<()> {
 /// A Prophet forecasting model, fitted with augurs' native optimizer instead of Stan.
 ///
 /// The keyword arguments are those of `prophet.Prophet`, apart from
-/// `mcmc_samples` and `stan_backend`, which aren't supported.
+/// `stan_backend`, which isn't supported. With `mcmc_samples`, `fit` samples
+/// with augurs' port of Stan's No-U-Turn sampler, as Prophet does with Stan.
 /// An argument that is left out or `None` takes Prophet's default.
 /// `holidays` is a table like Prophet's: `holiday` and `ds` columns, and
 /// optionally `lower_window` and `upper_window` (both or neither) and
@@ -475,6 +613,8 @@ pub struct Prophet {
     country_holidays: Option<String>,
     /// The `holidays` rows given to the constructor.
     holiday_rows: Vec<HolidayRow>,
+    /// Prophet's `mcmc_samples`: if positive, `fit` samples with MCMC.
+    mcmc_samples: u32,
 }
 
 /// What a component's name is for, when checking it with `validate_name`.
@@ -502,6 +642,7 @@ impl Prophet {
     fn new(opts: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let mut o = OptProphetOptions::default();
         let mut holiday_rows = Vec::new();
+        let mut mcmc_samples = 0;
         for (key, value) in opts.into_iter().flatten() {
             let key: String = key.extract()?;
             if value.is_none() {
@@ -544,6 +685,7 @@ impl Prophet {
                         Some(value.extract::<f64>()?.try_into().map_err(prophet_error)?)
                 }
                 "uncertainty_samples" => o.uncertainty_samples = Some(value.extract()?),
+                "mcmc_samples" => mcmc_samples = value.extract()?,
                 "holidays" => holiday_rows = holiday_rows_from(&value)?,
                 "scaling" => {
                     o.scaling = Some(match value.extract::<String>()?.as_str() {
@@ -569,6 +711,7 @@ impl Prophet {
             fit_called: false,
             country_holidays: None,
             holiday_rows,
+            mcmc_samples,
         })
     }
 
@@ -696,9 +839,11 @@ impl Prophet {
     /// :param df: the training data: `ds` and `y` columns, `cap` for logistic
     ///            growth, optionally `floor`, and a column for each regressor
     ///            and seasonality condition.
-    /// :param opts: optimizer options, as for `optimize_prophet`.
+    /// :param opts: optimizer options, as for `optimize_prophet`; or with
+    ///              `mcmc_samples`, sampling options, as in Prophet: `chains`,
+    ///              `iter_warmup`, `seed`, `adapt_delta` and `max_treedepth`.
     /// :return: the model.
-    /// :raises RuntimeError: if the optimization fails.
+    /// :raises RuntimeError: if the optimization or sampling fails.
     #[pyo3(signature = (df, **opts))]
     fn fit<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -710,7 +855,18 @@ impl Prophet {
                 "a Prophet model can only be fit once; create a new one",
             ));
         }
-        let opts = optimize_opts("fit", opts)?;
+        // With `mcmc_samples`, the options are for sampling, as in Prophet.
+        let (optimize, sample) = if slf.mcmc_samples > 0 {
+            let (sample, rest) = sample_opts(slf.mcmc_samples, opts)?;
+            if let Some((key, _)) = rest.first() {
+                return Err(PyTypeError::new_err(format!(
+                    "fit() got an unexpected keyword argument '{key}'"
+                )));
+            }
+            (OptimizeOpts::default(), Some(sample))
+        } else {
+            (optimize_opts("fit", opts)?, None)
+        };
         let ds = timestamps(&df.get_item("ds")?)?;
         let y = column(df, "y")?;
         // Like Prophet, use the holidays of the years with data.
@@ -737,7 +893,14 @@ impl Prophet {
         slf.fit_called = true;
         let py = slf.py();
         let inner = &mut slf.inner;
-        py.detach(|| inner.fit(data, opts)).map_err(prophet_error)?;
+        py.detach(|| match sample {
+            Some(sample) => inner.fit_mcmc(data, sample),
+            None => inner.fit(data, optimize),
+        })
+        .map_err(prophet_error)?;
+        if let Some(samples) = slf.inner.samples() {
+            warn_of_problems(py, samples)?;
+        }
         Ok(slf)
     }
 
@@ -818,7 +981,9 @@ impl Prophet {
                 lower: None,
                 upper: None,
             };
-            set("holidays", total, true)?;
+            // With MCMC, its bounds would need its value under each draw,
+            // which augurs-prophet doesn't predict, so leave them out.
+            set("holidays", total, slf.inner.samples().is_none())?;
         }
         for (name, p) in predictions
             .seasonalities
@@ -862,6 +1027,9 @@ impl Prophet {
                     .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 fields.insert("holiday_rows".to_string(), rows);
             }
+            if self.mcmc_samples > 0 {
+                fields.insert("mcmc_samples".to_string(), self.mcmc_samples.into());
+            }
         }
         Ok(value.to_string())
     }
@@ -886,11 +1054,17 @@ impl Prophet {
             .transpose()
             .map_err(invalid)?
             .unwrap_or_default();
+        let mcmc_samples = take("mcmc_samples")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(invalid)?
+            .unwrap_or_default();
         Ok(Self {
             inner: serde_json::from_value(value).map_err(invalid)?,
             fit_called: false,
             country_holidays,
             holiday_rows,
+            mcmc_samples,
         })
     }
 }

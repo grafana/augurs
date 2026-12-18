@@ -77,8 +77,8 @@ dist_matrix = dtw.distance_matrix([a, b])
 
 `augurs.ProphetBackend` is a Stan backend for the
 [`prophet`](https://pypi.org/project/prophet/) package that finds the same point
-estimates as its Stan optimizer, much faster. Assign it to a model before
-fitting (sampling isn't supported yet, so `mcmc_samples` must be 0):
+estimates as its Stan optimizer, much faster, and with `mcmc_samples`, the same
+posterior as its Stan sampler. Assign it to a model before fitting:
 
 ```python
 from prophet import Prophet
@@ -104,9 +104,9 @@ Either way, `prophet.diagnostics.cross_validation` uses it too.
 ### Prophet
 
 `augurs.Prophet` is a Prophet model that needs neither Stan nor the `prophet`
-package. It takes the same options as `prophet.Prophet`, apart from MCMC
-sampling, and fits and predicts from the same columns, in a pandas DataFrame or
-a dict of arrays:
+package. It takes the same options as `prophet.Prophet`, including
+`mcmc_samples`, and fits and predicts from the same columns, in a pandas
+DataFrame or a dict of arrays:
 
 ```python
 import numpy as np
