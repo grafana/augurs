@@ -226,19 +226,40 @@ fn initial_point(init: &InitialParams, inputs: &Inputs<'_>) -> Result<Vec<f64>, 
     Ok(x0)
 }
 
-/// Run `run` for each chain, in parallel where there are threads.
+/// Run `run` for each chain, in parallel where there are threads: like
+/// CmdStanPy, at most as many at once as there are cores.
 #[cfg(not(target_family = "wasm"))]
 fn run_chains<T: Send>(chains: u32, run: impl Fn(u32) -> T + Sync) -> Vec<T> {
-    let run = &run;
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex,
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(chains as usize);
+    let next = AtomicU32::new(0);
+    let results: Vec<Mutex<Option<T>>> = (0..chains).map(|_| Mutex::new(None)).collect();
+    // A panic in a chain panics here, once every worker has stopped.
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..chains)
-            .map(|chain| scope.spawn(move || run(chain)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    })
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let chain = next.fetch_add(1, Ordering::Relaxed);
+                if chain >= chains {
+                    break;
+                }
+                let result = run(chain);
+                *results[chain as usize].lock().expect("not poisoned") = Some(result);
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| {
+            r.into_inner()
+                .expect("not poisoned")
+                .expect("every chain ran")
+        })
+        .collect()
 }
 
 /// Run `run` for each chain, one after another.
