@@ -77,6 +77,10 @@ internal-ignore-build-failures = []
 bench = false
 
 [[bench]]
+name = "prophet-optimizers"
+harness = false
+
+[[bench]]
 name = "prophet-cmdstan-linear"
 harness = false
 required-features = ["cmdstan", "compile-cmdstan"]
