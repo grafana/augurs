@@ -14,7 +14,10 @@
 //! adjustment for that transform is only included if [`OptimizeOpts::jacobian`]
 //! is `true`.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use crate::optimizer::{
     Algorithm, Data, Error, InitialParams, OptimizeOpts, OptimizedParams, Optimizer, TrendIndicator,
@@ -52,13 +55,55 @@ use crate::optimizer::{
 /// let predictions = prophet.predict(None).unwrap();
 /// assert_eq!(predictions.yhat.point.len(), y.len());
 /// ```
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NativeOptimizer;
+#[derive(Debug, Clone, Default)]
+pub struct NativeOptimizer {
+    cache: Option<Arc<Cache>>,
+}
 
 impl NativeOptimizer {
     /// Create a new `NativeOptimizer`.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Create a `NativeOptimizer` that reuses work between fits of series
+    /// with the same timestamps.
+    ///
+    /// With linear or flat growth and no multiplicative seasonalities or
+    /// regressors (the default), most of the time spent fitting a long
+    /// series goes into factorising its design matrix, which depends on the
+    /// timestamps and the model's options but not on the values being fitted.
+    /// This optimizer and its clones keep the factorisation from their latest
+    /// such fit, and reuse it if the next fit has the same design matrix:
+    /// the same timestamps (after dropping points with missing values),
+    /// changepoints, seasonalities, holidays and extra regressors.
+    /// The results are exactly the same as without the cache.
+    ///
+    /// The cache holds one factorisation, which takes about
+    /// `8 * T * (P + K)` bytes for `T` points, `K` seasonality, holiday and
+    /// regressor features and `P = 2 + K + n_changepoints`: about 18 MB for
+    /// 90 days of 5-minutely data with the default options.
+    ///
+    /// Clones of this optimizer share its cache, including across threads.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use augurs_prophet::{NativeOptimizer, Prophet, TrainingData};
+    ///
+    /// let ds: Vec<i64> = (0..1000).map(|i| 1704067200 + i * 300).collect();
+    /// let optimizer = NativeOptimizer::with_cache();
+    /// for series in 0..3 {
+    ///     let y = (0..1000).map(|i| (series * i) as f64).collect();
+    ///     let data = TrainingData::new(ds.clone(), y).unwrap();
+    ///     let mut prophet = Prophet::new(Default::default(), optimizer.clone());
+    ///     prophet.fit(data, Default::default()).unwrap();
+    /// }
+    /// ```
+    pub fn with_cache() -> Self {
+        Self {
+            cache: Some(Default::default()),
+        }
     }
 }
 
@@ -72,7 +117,7 @@ impl Optimizer for NativeOptimizer {
         if opts.algorithm == Some(Algorithm::Bfgs) {
             tracing::warn!("NativeOptimizer does not implement BFGS; using L-BFGS instead");
         }
-        let mut model = Model::new(data, opts.jacobian.unwrap_or(false))?;
+        let mut model = Model::new(data, opts.jacobian.unwrap_or(false), self.cache.as_deref())?;
         let inputs = &model.inputs;
         if init.delta.len() != inputs.n_changepoints || init.beta.len() != inputs.n_regressors {
             return Err(Error::string(format!(
@@ -233,7 +278,7 @@ fn check_len(name: &str, actual: usize, expected: usize) -> Result<(), Error> {
 }
 
 impl<'a> Model<'a> {
-    fn new(data: &'a Data, jacobian: bool) -> Result<Self, Error> {
+    fn new(data: &'a Data, jacobian: bool, cache: Option<&Cache>) -> Result<Self, Error> {
         let n = usize_from("T", data.T)?;
         let n_changepoints = usize_from("S", data.S)?;
         let n_regressors = usize_from("K", data.K)?;
@@ -284,7 +329,6 @@ impl<'a> Model<'a> {
                 .filter(|(_, col)| col.iter().any(|&x| x != 0.0))
                 .collect()
         };
-        let additive = columns(&data.s_a);
         let multiplicative = columns(&data.s_m);
 
         let inputs = Inputs {
@@ -305,10 +349,10 @@ impl<'a> Model<'a> {
             TrendIndicator::Linear | TrendIndicator::Flat
         );
         let likelihood = if linear && multiplicative.is_empty() {
-            Likelihood::projected(&inputs, &additive)
+            Likelihood::projected(&inputs, data, cache)
         } else {
             Likelihood::Direct(Direct {
-                additive,
+                additive: columns(&data.s_a),
                 multiplicative,
                 xa: vec![0.0; n],
                 xm: vec![0.0; n],
@@ -371,43 +415,39 @@ struct Projected {
     resid: Vec<f64>,
 }
 
-impl Likelihood {
-    /// Set up the projected likelihood: see [`Likelihood::Projected`].
-    fn projected(inputs: &Inputs<'_>, additive: &[(usize, Vec<f64>)]) -> Self {
-        let n = inputs.y.len();
-        let p = inputs.n_theta();
-        // The design matrix, column-major. Columns for parameters which
-        // don't affect the mean are left as zeros.
-        let mut d = vec![0.0; n * p];
-        if inputs.trend_indicator == TrendIndicator::Linear {
-            d[K * n..(K + 1) * n].copy_from_slice(inputs.t);
-            for (j, &t_change) in inputs.t_change.iter().enumerate() {
-                let col = &mut d[(DELTA + j) * n..(DELTA + j + 1) * n];
-                // Points in segments after changepoint `j`.
-                let start = inputs.segment_start[j + 1];
-                for (d, t) in col[start..].iter_mut().zip(&inputs.t[start..]) {
-                    *d = t - t_change;
-                }
-            }
-        }
-        d[M * n..(M + 1) * n].fill(1.0);
-        for (k, col) in additive {
-            let j = DELTA + inputs.n_changepoints + k;
-            d[j * n..(j + 1) * n].copy_from_slice(col);
-        }
+/// Rows of the design matrix factorised at a time.
+///
+/// Each chunk is stacked under the `R` factor of the rows before it, so this
+/// costs about `P / CHUNK` extra work, and keeps the stack (`(P + CHUNK) * P`
+/// values) in a typical L2 cache.
+const CHUNK: usize = 512;
 
-        // Householder QR, applying the reflections to `y` as we go.
-        let rows = n.min(p);
-        let mut y = inputs.y.to_vec();
-        let mut r = vec![0.0; rows * p];
+/// The Householder reflections that reduce one stacked chunk to `R`.
+#[derive(Debug)]
+struct Reflections {
+    /// Column-major with `m` rows: reflection `j`'s vector is column `j`, from row `j`.
+    v: Vec<f64>,
+    m: usize,
+    /// `v'v` for each reflection, or zero if there was nothing to reflect.
+    vtv: Vec<f64>,
+}
+
+impl Reflections {
+    /// Reduces `w`, column-major with `m` rows and `p` columns, to upper
+    /// triangular form, writing `R` (row-major) into `r`.
+    fn reduce(mut w: Vec<f64>, m: usize, p: usize, r: &mut Vec<f64>) -> Self {
+        let rows = m.min(p);
+        r.clear();
+        r.resize(rows * p, 0.0);
+        let mut vtvs = vec![0.0; rows];
         for j in 0..rows {
-            let (left, right) = d.split_at_mut((j + 1) * n);
-            let v = &mut left[j * n + j..];
+            let (left, right) = w.split_at_mut((j + 1) * m);
+            let v = &mut left[j * m + j..];
             let norm = dot_lanes(v, v).sqrt();
             if norm == 0.0 {
                 // Nothing to eliminate: leave R[j, j] as zero.
                 for l in j + 1..p {
-                    r[j * p + l] = right[(l - j - 1) * n + j];
+                    r[j * p + l] = right[(l - j - 1) * m + j];
                 }
                 continue;
             }
@@ -415,28 +455,186 @@ impl Likelihood {
             // v = x - alpha * e1, so H = I - 2 v v' / v'v maps x to alpha * e1.
             let vtv = 2.0 * (norm * norm - alpha * v[0]);
             v[0] -= alpha;
-            let v = &*v;
-            let reflect = |x: &mut [f64]| {
-                let s = 2.0 * dot_lanes(v, x) / vtv;
-                axpy(-s, v, x);
-            };
             for l in j + 1..p {
-                let col = &mut right[(l - j - 1) * n + j..(l - j) * n];
-                reflect(col);
+                let col = &mut right[(l - j - 1) * m + j..(l - j) * m];
+                reflect(v, vtv, col);
                 r[j * p + l] = col[0];
             }
-            reflect(&mut y[j..]);
             r[j * p + j] = alpha;
+            vtvs[j] = vtv;
         }
-        let c0 = dot_lanes(&y[rows..], &y[rows..]);
-        y.truncate(rows);
+        Self { v: w, m, vtv: vtvs }
+    }
+
+    /// Applies the reflections to `[z; y]`, leaving the first `rows` values
+    /// in `z` and adding the sum of squares of the rest to `c0`.
+    fn project(&self, z: &mut Vec<f64>, y: &[f64], c0: &mut f64) {
+        z.extend_from_slice(y);
+        for (j, &vtv) in self.vtv.iter().enumerate() {
+            if vtv != 0.0 {
+                reflect(&self.v[j * self.m + j..(j + 1) * self.m], vtv, &mut z[j..]);
+            }
+        }
+        let rows = self.vtv.len();
+        *c0 += dot_lanes(&z[rows..], &z[rows..]);
+        z.truncate(rows);
+    }
+}
+
+/// Applies the Householder reflection `I - 2 v v' / vtv` to `x`.
+#[inline]
+fn reflect(v: &[f64], vtv: f64, x: &mut [f64]) {
+    let s = 2.0 * dot_lanes(v, x) / vtv;
+    axpy(-s, v, x);
+}
+
+impl Likelihood {
+    /// Set up the projected likelihood: see [`Likelihood::Projected`].
+    ///
+    /// The QR decomposition is a sequential tall-skinny QR: each [`CHUNK`]
+    /// of rows of the design matrix is stacked under the `R` factor of the
+    /// rows before it and reduced to a new `R`. This keeps the work in
+    /// cache, and never builds the whole design matrix.
+    ///
+    /// If `cache` holds the factorisation of the same design matrix, only
+    /// its reflections are applied to `y`; otherwise the factorisation is
+    /// stored there. Either way `y` goes through the same arithmetic.
+    fn projected(inputs: &Inputs<'_>, data: &Data, cache: Option<&Cache>) -> Self {
+        let n = inputs.y.len();
+        let p = inputs.n_theta();
+        let (mut z, mut c0) = (Vec::new(), 0.0);
+        let chunks = (0..n)
+            .step_by(CHUNK)
+            .map(|start| start..n.min(start + CHUNK));
+        let cached = cache
+            .and_then(|cache| cache.lock().ok()?.clone())
+            .filter(|qr| qr.matches(data));
+        let r = if let Some(qr) = cached {
+            for (reflections, rows) in qr.chunks.iter().zip(chunks) {
+                reflections.project(&mut z, &inputs.y[rows], &mut c0);
+            }
+            qr.r.clone()
+        } else {
+            let mut r = Vec::new();
+            let mut kept = Vec::new();
+            let mut w = Vec::new();
+            for rows in chunks {
+                let top = z.len();
+                let m = top + rows.len();
+                w.clear();
+                w.resize(m * p, 0.0);
+                for j in 0..top {
+                    for l in j..p {
+                        w[l * m + j] = r[j * p + l];
+                    }
+                }
+                design_rows(inputs, data, rows.clone(), &mut w, m, top);
+                let reflections = Reflections::reduce(w, m, p, &mut r);
+                reflections.project(&mut z, &inputs.y[rows], &mut c0);
+                if cache.is_some() {
+                    kept.push(reflections);
+                    w = Vec::new();
+                } else {
+                    w = reflections.v;
+                }
+            }
+            if let Some(mut slot) = cache.and_then(|cache| cache.lock().ok()) {
+                *slot = Some(Arc::new(CachedQr {
+                    trend_indicator: data.trend_indicator,
+                    t: data.t.clone(),
+                    t_change: data.t_change.clone(),
+                    s_a: data.s_a.clone(),
+                    x: data.X.clone(),
+                    r: r.clone(),
+                    chunks: kept,
+                }));
+            }
+            r
+        };
         Self::Projected(Projected {
             r,
-            rows,
-            z: y,
+            rows: z.len(),
+            resid: vec![0.0; z.len()],
+            z,
             c0,
-            resid: vec![0.0; rows],
         })
+    }
+}
+
+/// The cache of a [`NativeOptimizer`] made with [`NativeOptimizer::with_cache`].
+type Cache = Mutex<Option<Arc<CachedQr>>>;
+
+/// The factorisation of a design matrix, and the inputs it was built from.
+struct CachedQr {
+    trend_indicator: TrendIndicator,
+    t: Vec<f64>,
+    t_change: Vec<f64>,
+    s_a: Vec<i32>,
+    x: Vec<f64>,
+    /// `R`, as in [`Projected`].
+    r: Vec<f64>,
+    /// The reflections for each [`CHUNK`] of rows.
+    chunks: Vec<Reflections>,
+}
+
+impl CachedQr {
+    /// Whether `data` has the same design matrix, comparing values bit for bit.
+    fn matches(&self, data: &Data) -> bool {
+        fn same(a: &[f64], b: &[f64]) -> bool {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+        }
+        self.trend_indicator == data.trend_indicator
+            && self.s_a == data.s_a
+            && same(&self.t, &data.t)
+            && same(&self.t_change, &data.t_change)
+            && same(&self.x, &data.X)
+    }
+}
+
+impl std::fmt::Debug for CachedQr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedQr")
+            .field("points", &self.t.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Writes `rows` of the design matrix into `w`, column-major with `m` rows,
+/// from row `offset`.
+///
+/// Columns for parameters which don't affect the mean are left as they are.
+fn design_rows(
+    inputs: &Inputs<'_>,
+    data: &Data,
+    rows: std::ops::Range<usize>,
+    w: &mut [f64],
+    m: usize,
+    offset: usize,
+) {
+    let col = |j: usize| j * m + offset..j * m + offset + rows.len();
+    let t = &inputs.t[rows.clone()];
+    if inputs.trend_indicator == TrendIndicator::Linear {
+        w[col(K)].copy_from_slice(t);
+        for (j, &t_change) in inputs.t_change.iter().enumerate() {
+            // Points in segments after changepoint `j`.
+            let first = inputs.segment_start[j + 1].clamp(rows.start, rows.end) - rows.start;
+            for (d, t) in w[col(DELTA + j)][first..].iter_mut().zip(&t[first..]) {
+                *d = t - t_change;
+            }
+        }
+    }
+    w[col(M)].fill(1.0);
+    let n_regressors = inputs.n_regressors;
+    let x = &data.X[rows.start * n_regressors..rows.end * n_regressors];
+    for (k, &s) in data.s_a.iter().enumerate().filter(|(_, &s)| s != 0) {
+        let scale = f64::from(s);
+        let j = DELTA + inputs.n_changepoints + k;
+        for (d, x) in w[col(j)]
+            .iter_mut()
+            .zip(x.iter().skip(k).step_by(n_regressors))
+        {
+            *d = x * scale;
+        }
     }
 }
 
@@ -1208,7 +1406,11 @@ mod test {
 
     /// Test data, with multiplicative features only if `multiplicative`.
     fn data(trend_indicator: TrendIndicator, multiplicative: bool) -> Data {
-        let n = 60;
+        data_with_len(trend_indicator, multiplicative, 60)
+    }
+
+    /// Like [`data`], with `n` points.
+    fn data_with_len(trend_indicator: TrendIndicator, multiplicative: bool, n: usize) -> Data {
         let n_regressors = 4;
         let t: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
         let y: Vec<f64> = t
@@ -1255,7 +1457,7 @@ mod test {
             for multiplicative in [false, true] {
                 for jacobian in [false, true] {
                     let data = data(trend, multiplicative);
-                    let mut model = Model::new(&data, jacobian).unwrap();
+                    let mut model = Model::new(&data, jacobian, None).unwrap();
                     let projected = matches!(model.likelihood, Likelihood::Projected(_));
                     assert_eq!(
                         projected,
@@ -1290,9 +1492,13 @@ mod test {
     fn objective_matches_stan_model() {
         // Compute the (negative, unnormalized) log density directly from the
         // Stan model's definition, using the dense changepoint matrix.
-        for multiplicative in [false, true] {
-            let data = data(TrendIndicator::Linear, multiplicative);
-            let mut model = Model::new(&data, false).unwrap();
+        // Fewer points than parameters, one chunk of the QR decomposition, and several.
+        for (n, multiplicative) in [5, 60, 2 * CHUNK + 7]
+            .into_iter()
+            .flat_map(|n| [(n, false), (n, true)])
+        {
+            let data = data_with_len(TrendIndicator::Linear, multiplicative, n);
+            let mut model = Model::new(&data, false, None).unwrap();
             let x = X;
             let (k, m, sigma) = (x[0], x[1], f64::exp(x[9]));
             let (delta, beta) = (&x[2..5], &x[5..9]);
@@ -1326,9 +1532,75 @@ mod test {
             let actual = model.eval(&x, &mut grad).unwrap();
             assert!(
                 (actual - expected).abs() < 1e-9 * expected.abs(),
-                "multiplicative={multiplicative}: {actual} vs {expected}"
+                "n={n}, multiplicative={multiplicative}: {actual} vs {expected}"
             );
         }
+    }
+
+    /// A cached factorisation is only reused for the same design matrix,
+    /// and gives exactly the same fit as computing it again.
+    #[test]
+    fn cache_gives_identical_fits() {
+        let n = 2 * CHUNK + 7;
+        let base = data_with_len(TrendIndicator::Linear, false, n);
+        let new_y = Data {
+            y: base.y.iter().map(|y| 2.0 * y - 0.3).collect(),
+            ..base.clone()
+        };
+        let new_t = Data {
+            t: base.t.iter().map(|t| t * t).collect(),
+            ..base.clone()
+        };
+        let flat = Data {
+            trend_indicator: TrendIndicator::Flat,
+            ..base.clone()
+        };
+        let init = InitialParams {
+            k: 0.5,
+            m: 0.0,
+            delta: vec![0.0; 3],
+            beta: vec![0.0; 4],
+            sigma_obs: pf(1.0),
+        };
+        let bits = |p: &OptimizedParams| -> Vec<u64> {
+            [p.k, p.m, *p.sigma_obs]
+                .iter()
+                .chain(&p.delta)
+                .chain(&p.beta)
+                .chain(&p.trend)
+                .map(|x| x.to_bits())
+                .collect()
+        };
+        let optimizer = NativeOptimizer::with_cache();
+        let cached = || optimizer.cache.as_ref().unwrap().lock().unwrap().clone();
+        let mut previous = None;
+        for (name, data, hit) in [
+            ("first fit", &base, false),
+            ("new y", &new_y, true),
+            ("new t", &new_t, false),
+            ("flat trend", &flat, false),
+            ("back to the first", &base, false),
+            ("same again", &base, true),
+        ] {
+            let expected = NativeOptimizer::new()
+                .optimize(&init, data, &Default::default())
+                .expect(name);
+            let actual = optimizer
+                .clone()
+                .optimize(&init, data, &Default::default())
+                .unwrap();
+            assert_eq!(bits(&actual), bits(&expected), "{name}");
+            let now = cached().unwrap();
+            let reused = previous.as_ref().is_some_and(|p| Arc::ptr_eq(p, &now));
+            assert_eq!(reused, hit, "{name}");
+            previous = Some(now);
+        }
+        // Fits that don't use the QR decomposition leave the cache alone.
+        let multiplicative = data_with_len(TrendIndicator::Linear, true, n);
+        optimizer
+            .optimize(&init, &multiplicative, &Default::default())
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached().unwrap(), previous.as_ref().unwrap()));
     }
 
     #[test]
@@ -1359,7 +1631,7 @@ mod test {
         ] {
             for multiplicative in [false, true] {
                 let data = data(trend, multiplicative);
-                let mut model = Model::new(&data, false).unwrap();
+                let mut model = Model::new(&data, false, None).unwrap();
                 let mut f = |x: &[f64], g: &mut [f64]| model.eval(x, g);
                 // Prophet's initial values: zero apart from the trend
                 // (where `k = 0` would divide by zero in the logistic trend).
