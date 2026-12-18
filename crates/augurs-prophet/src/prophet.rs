@@ -15,8 +15,8 @@ use prep::{ComponentColumns, Modes, Preprocessed, Scales};
 use crate::{
     forecaster::ProphetForecaster,
     optimizer::{InitialParams, OptimizeOpts, OptimizedParams, Optimizer},
-    Error, EstimationMode, FeaturePrediction, IncludeHistory, IntervalWidth, PredictionData,
-    Predictions, Regressor, Seasonality, TimestampSeconds, TrainingData,
+    Error, EstimationMode, FeaturePrediction, GrowthType, IncludeHistory, IntervalWidth,
+    PredictionData, Predictions, Regressor, Seasonality, TimestampSeconds, TrainingData,
 };
 
 /// The Prophet time series forecasting model.
@@ -334,11 +334,32 @@ impl<O: Optimizer> Prophet<O> {
             let use_jacobian = self.opts.estimation == EstimationMode::Map;
             opts.jacobian = Some(use_jacobian);
         }
-        self.optimized = Some(
-            self.optimizer
-                .optimize(&init, &preprocessed.data, &opts)
-                .map_err(|e| Error::OptimizationFailed(e.to_string()))?,
-        );
+        let y = &preprocessed.data.y;
+        let constant = y.windows(2).all(|w| w[0] == w[1]);
+        let optimized =
+            if constant && matches!(self.opts.growth, GrowthType::Linear | GrowthType::Flat) {
+                // Like the Python library, don't optimize a constant series: the
+                // initial parameters already fit it exactly, and the likelihood
+                // is unbounded as `sigma_obs` goes to zero, so optimizers can fail.
+                OptimizedParams {
+                    k: init.k,
+                    m: init.m,
+                    sigma_obs: 1e-9.try_into().expect("1e-9 is positive and finite"),
+                    delta: init.delta.clone(),
+                    beta: init.beta.clone(),
+                    trend: preprocessed
+                        .data
+                        .t
+                        .iter()
+                        .map(|t| init.k * t + init.m)
+                        .collect(),
+                }
+            } else {
+                self.optimizer
+                    .optimize(&init, &preprocessed.data, &opts)
+                    .map_err(|e| Error::OptimizationFailed(e.to_string()))?
+            };
+        self.optimized = Some(optimized);
         self.processed = Some(preprocessed);
         self.init = Some(init);
         Ok(())
@@ -797,7 +818,7 @@ mod test_fit {
     use crate::{
         optimizer::{mock_optimizer::MockOptimizer, InitialParams},
         testdata::{daily_univariate_ts, train_test_splitn},
-        Prophet, ProphetOptions, TrendIndicator,
+        GrowthType, Prophet, ProphetOptions, TrainingData, TrendIndicator,
     };
 
     /// This test is extracted from the `fit_predict` test of the Python Prophet
@@ -862,6 +883,31 @@ mod test_fit {
             first,
             &[0.781831, 0.623490, 0.974928, -0.222521, 0.433884, -0.900969],
         );
+    }
+
+    /// Like the Python library, constant series with linear or flat growth
+    /// are fit without calling the optimizer.
+    #[test]
+    fn fit_constant() {
+        for growth in [GrowthType::Linear, GrowthType::Flat] {
+            for value in [0.0, 5.0] {
+                let n = 50;
+                let ds = (0..n).map(|i| 1_700_000_000 + i * 86_400).collect();
+                let train = TrainingData::new(ds, vec![value; n as usize]).unwrap();
+                let opts = ProphetOptions {
+                    growth,
+                    ..Default::default()
+                };
+                let mut prophet = Prophet::new(opts, MockOptimizer::new());
+                prophet.fit(train, Default::default()).unwrap();
+                assert!(prophet.optimizer.take_call().is_none());
+                let predictions = prophet.predict(None).unwrap();
+                let expected = vec![value; n as usize];
+                assert_all_close(&predictions.yhat.point, &expected);
+                assert_all_close(&predictions.yhat.lower.unwrap(), &expected);
+                assert_all_close(&predictions.yhat.upper.unwrap(), &expected);
+            }
+        }
     }
 
     // Regression test for https://github.com/grafana/augurs/issues/209.
