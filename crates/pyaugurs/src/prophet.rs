@@ -551,7 +551,10 @@ from prophet.models import StanBackendEnum
 
 def register(backend):
     original = StanBackendEnum.get_backend_class
-    if getattr(original, "__augurs__", False):
+    # Leave a prophet that has its own augurs backend, or is already wrapped, alone.
+    if backend.get_type() in StanBackendEnum.__members__ or getattr(
+        original, "__augurs__", False
+    ):
         return
 
     def get_backend_class(name):
@@ -569,7 +572,9 @@ def register(backend):
 /// Afterwards `Prophet(stan_backend="AUGURS")` works, and so do
 /// `cross_validation` and regressor models, which recreate the model by
 /// backend name. This wraps `prophet.models.StanBackendEnum.get_backend_class`;
-/// calling it again does nothing. Creating a `ProphetBackend` calls it.
+/// calling it again does nothing, and so does calling it with a version of
+/// prophet that has its own `"AUGURS"` backend. Creating a `ProphetBackend`
+/// calls it.
 ///
 /// :raises ImportError: if `prophet` isn't installed.
 #[pyfunction]

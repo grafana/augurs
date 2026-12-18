@@ -57,6 +57,25 @@ def test_by_name():
     assert type(prophet.Prophet(stan_backend="CMDSTANPY").stan_backend).__name__ == "CmdStanPyBackend"
 
 
+def test_leaves_builtin_augurs_backend_alone(monkeypatch):
+    # A prophet with its own AUGURS backend needs no registering.
+    from enum import Enum
+
+    import prophet.models
+
+    class Backends(Enum):
+        CMDSTANPY = 1
+        AUGURS = 2
+
+        @staticmethod
+        def get_backend_class(name):
+            return name
+
+    monkeypatch.setattr(prophet.models, "StanBackendEnum", Backends)
+    register_prophet_backend()
+    assert not hasattr(Backends.get_backend_class, "__augurs__")
+
+
 def test_cross_validation():
     # cross_validation refits copies of the model, which find the backend by name.
     m = augurs_prophet(uncertainty_samples=0).fit(daily_df())
