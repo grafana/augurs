@@ -19,8 +19,8 @@ Available features include:
 - `dtw` - Dynamic Time Warping distance calculations
 - `full` - All features
 - `prophet` - Facebook Prophet forecasting model
-- `prophet-cmdstan` - Prophet with cmdstan backend
-- `prophet-wasmstan` - Prophet with WebAssembly stan backend
+- `prophet-cmdstan` - (deprecated) Prophet with cmdstan backend
+- `prophet-wasmstan` - (deprecated) Prophet with WebAssembly stan backend
 - `seasons` - Seasonality detection
 
 For example, to use forecasting with ETS and MSTL:
