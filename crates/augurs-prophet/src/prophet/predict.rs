@@ -166,18 +166,29 @@ impl<O> Prophet<O> {
             let (k, m) = k_m[k_m.len() - 1];
             k_m.push((k + delta, m - cp_t * delta));
         }
+        let changepoints_t = changepoints.iter().map(|(cp_t, _)| *cp_t).collect_vec();
+        Self::in_force(t, changepoints_t, k_m).map(|(t, (k, m))| t * k + m)
+    }
+
+    /// Pair each point of `t` with the value in force at it: `values[n]`,
+    /// where `n` is the number of the sorted `changepoints_t` at or before it.
+    fn in_force<'a, T: Copy + 'a>(
+        t: &'a [f64],
+        changepoints_t: Vec<f64>,
+        values: Vec<T>,
+    ) -> impl Iterator<Item = (f64, T)> + 'a {
+        debug_assert_eq!(values.len(), changepoints_t.len() + 1);
         // `t` is normally sorted, so carry the count over from the previous
         // point, starting again with a binary search when `t` goes backwards.
         let mut n_before = 0;
-        t.iter().map(move |t| {
-            if n_before > 0 && changepoints[n_before - 1].0 > *t {
-                n_before = changepoints.partition_point(|(cp_t, _)| cp_t <= t);
+        t.iter().map(move |&t| {
+            if n_before > 0 && changepoints_t[n_before - 1] > t {
+                n_before = changepoints_t.partition_point(|&cp_t| cp_t <= t);
             }
-            while n_before < changepoints.len() && changepoints[n_before].0 <= *t {
+            while n_before < changepoints_t.len() && changepoints_t[n_before] <= t {
                 n_before += 1;
             }
-            let (k, m) = k_m[n_before];
-            t * k + m
+            (t, values[n_before])
         })
     }
 
@@ -203,19 +214,19 @@ impl<O> Prophet<O> {
             gammas_sum += gammas[i];
         }
 
-        // Get cumulative rate and offset at each time point.
-        let mut k_t = vec![k; t.len()];
-        let mut m_t = vec![m; t.len()];
-        for (s, t_s) in changepoints_t.iter().enumerate() {
-            for (i, t_i) in t.iter().enumerate() {
-                if t_i >= t_s {
-                    k_t[i] += deltas[s];
-                    m_t[i] += gammas[s];
-                }
-            }
+        // The rate and offset in force after each changepoint, as running sums
+        // over the changepoints in time order, like `piecewise_linear`.
+        let mut changepoints = izip!(changepoints_t.iter().copied(), deltas, gammas).collect_vec();
+        changepoints.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut k_m = Vec::with_capacity(changepoints.len() + 1);
+        k_m.push((k, m));
+        for &(_, delta, gamma) in &changepoints {
+            let (k, m) = k_m[k_m.len() - 1];
+            k_m.push((k + delta, m + gamma));
         }
-
-        izip!(cap, t, k_t, m_t).map(|(cap, t, k, m)| cap / (1.0 + (-k * (t - m)).exp()))
+        let changepoints_t = changepoints.iter().map(|(cp_t, ..)| *cp_t).collect_vec();
+        izip!(cap, Self::in_force(t, changepoints_t, k_m))
+            .map(|(cap, (t, (k, m)))| cap / (1.0 + (-k * (t - m)).exp()))
     }
 
     /// Evaluate the flat trend function.
@@ -734,6 +745,15 @@ mod test {
         ];
         for (a, b) in y.iter().zip(y_true) {
             assert_approx_eq!(a, b);
+        }
+
+        // The times don't need to be in order.
+        let t_shuffled = [9.0, 2.0, 10.0, 4.0, 0.0, 8.0, 5.0, 7.0, 1.0, 6.0, 3.0];
+        let y =
+            Prophet::<()>::piecewise_logistic(&t_shuffled, &cap, &deltas, k, m, &changepoints_t)
+                .collect_vec();
+        for (a, t) in y.iter().zip(t_shuffled) {
+            assert_approx_eq!(a, y_true[t as usize]);
         }
     }
 
