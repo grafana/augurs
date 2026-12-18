@@ -10,6 +10,7 @@ use crate::{Error, FeatureMode, Holiday, PositiveFloat, TimestampSeconds, TrendI
 
 /// The type of growth to use.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum GrowthType {
     /// Linear growth (default).
     #[default]
@@ -32,6 +33,7 @@ impl From<GrowthType> for TrendIndicator {
 
 /// Define whether to include a specific seasonality, and how it should be specified.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SeasonalityOption {
     /// Automatically determine whether to include this seasonality.
     ///
@@ -55,6 +57,7 @@ pub enum SeasonalityOption {
 
 /// How to scale the data prior to fitting the model.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Scaling {
     /// Use abs-max scaling (the default).
     #[default]
@@ -70,6 +73,7 @@ pub enum Scaling {
 /// The enum will be marked as `non_exhaustive` until that point.
 #[derive(Clone, Debug, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EstimationMode {
     /// Use MLE estimation.
     #[default]
@@ -91,6 +95,11 @@ pub enum EstimationMode {
 ///
 /// Defaults to `0.8` for 80% intervals.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "f64", into = "f64")
+)]
 pub struct IntervalWidth(f64);
 
 impl Default for IntervalWidth {
@@ -267,6 +276,7 @@ impl From<OptProphetOptions> for ProphetOptions {
 
 /// Options for Prophet, after applying defaults.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProphetOptions {
     /// The type of growth (trend) to use.
     ///

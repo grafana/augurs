@@ -7,6 +7,7 @@ use crate::{
 
 /// The mode of a seasonality, regressor, or holiday.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FeatureMode {
     /// Additive mode.
     #[default]
@@ -41,6 +42,7 @@ pub enum FeatureMode {
 /// [dt]: https://docs.rs/chrono/latest/chrono/struct.DateTime.html
 /// [ts]: https://docs.rs/chrono/latest/chrono/struct.DateTime.html#method.timestamp
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HolidayOccurrence {
     pub(crate) start: TimestampSeconds,
     pub(crate) end: TimestampSeconds,
@@ -108,6 +110,7 @@ impl HolidayOccurrence {
 
 /// A holiday to be considered by the Prophet model.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Holiday {
     pub(crate) occurrences: Vec<HolidayOccurrence>,
     pub(crate) prior_scale: Option<PositiveFloat>,
@@ -139,6 +142,7 @@ fn floor_day(ds: TimestampSeconds, offset: i32) -> TimestampSeconds {
 
 /// Whether or not to standardize a regressor.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Standardize {
     /// Automatically determine whether to standardize.
     ///
@@ -167,6 +171,7 @@ impl From<bool> for Standardize {
 /// This will be inserted into [`Scales::extra_regressors`]
 /// if the regressor is standardized.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct RegressorScale {
     /// Whether to standardize this regressor.
     ///
@@ -195,6 +200,7 @@ impl Default for RegressorScale {
 /// By default, regressors inherit the `holidays_prior_scale`
 /// configured on the Prophet model as their prior scale.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Regressor {
     pub(crate) mode: FeatureMode,
     pub(crate) prior_scale: Option<PositiveFloat>,
@@ -236,6 +242,7 @@ impl Regressor {
 
 /// A seasonality to include in the model.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Seasonality {
     pub(crate) period: PositiveFloat,
     pub(crate) fourier_order: NonZeroU32,

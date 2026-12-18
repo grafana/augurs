@@ -80,6 +80,12 @@ module for details on how to obtain the model binary.
 This is deprecated in favour of `NativeOptimizer`, and will be removed once
 `NativeOptimizer` supports sampling.
 
+## Saving fitted models
+
+With the `serde` feature, `Prophet` implements `Serialize` and `Deserialize`, so
+a fitted model can be stored, for example as JSON with `serde_json`, and loaded
+later to predict. The optimizer isn't stored: deserializing uses its `Default`.
+
 ## Credits
 
 This implementation is based heavily on the original [Prophet] Python

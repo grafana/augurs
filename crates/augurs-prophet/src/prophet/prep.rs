@@ -19,6 +19,7 @@ const ONE_DAY_IN_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 pub(crate) const ONE_DAY_IN_SECONDS_INT: i64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Scales {
     pub(super) logistic_floor: bool,
     pub(super) y_min: f64,
@@ -651,7 +652,9 @@ impl<O> Prophet<O> {
         modes: &mut Modes,
     ) -> HashSet<String> {
         let mut holiday_names = HashSet::with_capacity(holidays.len());
-        for (name, holiday) in holidays {
+        // Sorted, so the columns come out in the same order whatever the
+        // map's hasher; fitted coefficients are matched to columns by position.
+        for (name, holiday) in holidays.into_iter().sorted_by(|a, b| a.0.cmp(&b.0)) {
             // Keep track of holiday columns here.
             // For each day surrounding the holiday (decided by the lower and upper windows),
             // plus the holiday itself, we want to create a new feature which is 0.0 for all
@@ -919,6 +922,7 @@ impl<O> Prophet<O> {
 
 /// Historical data after preprocessing.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct ProcessedData {
     pub(super) ds: Vec<TimestampSeconds>,
     pub(super) t: Vec<f64>,
@@ -1094,7 +1098,7 @@ mod test {
         let mut prophet = Prophet::new(opts.clone(), MockOptimizer::new());
         prophet.fit(data.clone(), Default::default()).unwrap();
         assert!(prophet.scales.unwrap().logistic_floor);
-        assert_approx_eq!(prophet.processed.unwrap().history.y_scaled[0], 1.0);
+        assert_approx_eq!(prophet.history.unwrap().y_scaled[0], 1.0);
 
         data.y.iter_mut().for_each(|y| *y += 10.0);
         for f in data.floor.as_mut().unwrap() {
@@ -1105,7 +1109,7 @@ mod test {
         }
         let mut prophet = Prophet::new(opts.clone(), MockOptimizer::new());
         prophet.fit(data, Default::default()).unwrap();
-        assert_eq!(prophet.processed.unwrap().history.y_scaled[0], 1.0);
+        assert_eq!(prophet.history.unwrap().y_scaled[0], 1.0);
     }
 
     #[test]
@@ -1127,10 +1131,9 @@ mod test {
         assert!(prophet.scales.unwrap().logistic_floor);
         assert!(
             prophet
-                .processed
+                .history
                 .as_ref()
                 .unwrap()
-                .history
                 .y_scaled
                 .iter()
                 .copied()
@@ -1139,9 +1142,8 @@ mod test {
         );
         assert!(
             prophet
-                .processed
-                .unwrap()
                 .history
+                .unwrap()
                 .y_scaled
                 .iter()
                 .copied()
@@ -1160,10 +1162,9 @@ mod test {
         prophet.fit(data, Default::default()).unwrap();
         assert!(
             prophet
-                .processed
+                .history
                 .as_ref()
                 .unwrap()
-                .history
                 .y_scaled
                 .iter()
                 .copied()
@@ -1172,9 +1173,8 @@ mod test {
         );
         assert!(
             prophet
-                .processed
-                .unwrap()
                 .history
+                .unwrap()
                 .y_scaled
                 .iter()
                 .copied()
@@ -1615,7 +1615,7 @@ mod test {
         prophet.fit(data, Default::default()).unwrap();
 
         let features = prophet
-            .make_all_features(&prophet.processed.as_ref().unwrap().history)
+            .make_all_features(prophet.history.as_ref().unwrap())
             .unwrap();
 
         // Find the prior scale for the regressor
