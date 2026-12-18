@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use augurs_core::FloatIterExt;
 use itertools::{izip, Itertools};
 use rand::{distr::Uniform, rng, RngExt};
-use statrs::distribution::{Laplace, Normal, Poisson};
+use statrs::distribution::{ContinuousCDF, Laplace, Normal, Poisson};
 
 use crate::{optimizer::OptimizedParams, Error, GrowthType, Prophet, TimestampSeconds};
 
@@ -108,15 +108,6 @@ pub enum IncludeHistory {
     Yes,
     /// Do not include the historical dates in the future data frame.
     No,
-}
-
-/// Samples of `yhat` and the trend, grouped by timestamp: the samples for
-/// timestamp `i` are at `i * n_samples..(i + 1) * n_samples`.
-#[derive(Debug)]
-pub(super) struct PosteriorPredictiveSamples {
-    pub(super) n_samples: usize,
-    pub(super) yhat: Vec<f64>,
-    pub(super) trend: Vec<f64>,
 }
 
 impl<O> Prophet<O> {
@@ -327,6 +318,10 @@ impl<O> Prophet<O> {
         }
     }
 
+    /// Set the intervals of `yhat` and the trend.
+    ///
+    /// `features` holds the point predictions of the additive and
+    /// multiplicative components, which are the same in every sample.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn predict_uncertainty(
         &self,
@@ -338,27 +333,87 @@ impl<O> Prophet<O> {
         trend: &mut FeaturePrediction,
         y_scale: f64,
     ) -> Result<(), Error> {
-        let mut sim_values =
-            self.sample_posterior_predictive(df, features, params, changepoints_t, y_scale)?;
-        let lower_p = 100.0 * (1.0 - *self.opts.interval_width) / 2.0;
-        let upper_p = 100.0 * (1.0 + *self.opts.interval_width) / 2.0;
+        let width = *self.opts.interval_width;
+        let lower_p = 100.0 * (1.0 - width) / 2.0;
+        let upper_p = 100.0 * (1.0 + width) / 2.0;
+        let mut yhat_lower = yhat.point.clone();
+        let mut yhat_upper = yhat.point.clone();
+        let mut trend_lower = trend.point.clone();
+        let mut trend_upper = trend.point.clone();
 
-        let mut yhat_lower = Vec::with_capacity(df.ds.len());
-        let mut yhat_upper = Vec::with_capacity(df.ds.len());
-        let mut trend_lower = Vec::with_capacity(df.ds.len());
-        let mut trend_upper = Vec::with_capacity(df.ds.len());
+        // New changepoints are only sampled after the history (`t > 1`), so
+        // up to its end every sample has the point trend, and `yhat`'s
+        // interval is the observation noise around its point prediction. Its
+        // quantiles are exact there, where sampling would only estimate them.
+        // A width of 1 has infinite quantiles, so then those points are
+        // sampled too, giving the extremes of their samples as Prophet does.
+        let sampled = if width < 1.0 {
+            let noise_scale = *params.sigma_obs * y_scale;
+            let z = Normal::standard();
+            let lower = noise_scale * z.inverse_cdf(lower_p / 100.0);
+            let upper = noise_scale * z.inverse_cdf(upper_p / 100.0);
+            let mut sampled = Vec::new();
+            for (i, t) in df.t.iter().enumerate() {
+                if *t > 1.0 {
+                    sampled.push(i);
+                } else {
+                    yhat_lower[i] += lower;
+                    yhat_upper[i] += upper;
+                }
+            }
+            sampled
+        } else {
+            (0..df.t.len()).collect()
+        };
 
-        let n_samples = sim_values.n_samples;
-        for (yhat_samples, trend_samples) in sim_values
-            .yhat
-            .chunks_exact_mut(n_samples)
-            .zip(sim_values.trend.chunks_exact_mut(n_samples))
-        {
-            yhat_lower.push(percentile(yhat_samples, lower_p));
-            yhat_upper.push(percentile(yhat_samples, upper_p));
-            trend_lower.push(percentile(trend_samples, lower_p));
-            trend_upper.push(percentile(trend_samples, upper_p));
+        if !sampled.is_empty() {
+            let n_samples = self.opts.uncertainty_samples as usize;
+            let t_max = df.t.iter().copied().nanmax(true);
+            let trends = (0..n_samples)
+                .map(|_| Self::sample_changepoints(t_max, changepoints_t, params))
+                .collect_vec();
+            let noise = Normal::new(0.0, *params.sigma_obs).expect("sigma must be non-negative");
+            let mut rng = rng();
+            // Hold the samples of one block of points at a time, grouped by
+            // point, rather than every sample of every point.
+            const BLOCK: usize = 1024;
+            let mut yhat_samples = vec![0.0; BLOCK * n_samples];
+            let mut trend_samples = vec![0.0; BLOCK * n_samples];
+            for block in sampled.chunks(BLOCK) {
+                let t = block.iter().map(|&i| df.t[i]).collect_vec();
+                let cap = df
+                    .cap_scaled
+                    .as_ref()
+                    .map(|cap| block.iter().map(|&i| cap[i]).collect_vec());
+                let floor = block.iter().map(|&i| df.floor[i]).collect_vec();
+                for (s, (sample_changepoints_t, sample_params)) in trends.iter().enumerate() {
+                    let sample_trend = self.predict_trend(
+                        &t,
+                        &cap,
+                        &floor,
+                        sample_changepoints_t,
+                        sample_params,
+                        y_scale,
+                    )?;
+                    for (j, (&i, trend)) in block.iter().zip(sample_trend.point).enumerate() {
+                        let noise = rng.sample::<f64, _>(noise) * y_scale;
+                        trend_samples[j * n_samples + s] = trend;
+                        yhat_samples[j * n_samples + s] = trend
+                            * (1.0 + features.multiplicative.point[i])
+                            + features.additive.point[i]
+                            + noise;
+                    }
+                }
+                for (j, &i) in block.iter().enumerate() {
+                    let samples = j * n_samples..(j + 1) * n_samples;
+                    yhat_lower[i] = percentile(&mut yhat_samples[samples.clone()], lower_p);
+                    yhat_upper[i] = percentile(&mut yhat_samples[samples.clone()], upper_p);
+                    trend_lower[i] = percentile(&mut trend_samples[samples.clone()], lower_p);
+                    trend_upper[i] = percentile(&mut trend_samples[samples], upper_p);
+                }
+            }
         }
+
         yhat.lower = Some(yhat_lower);
         yhat.upper = Some(yhat_upper);
         trend.lower = Some(trend_lower);
@@ -366,110 +421,18 @@ impl<O> Prophet<O> {
         Ok(())
     }
 
-    /// Sample posterior predictive values from the model.
+    /// Draw the changepoints of one sample of the trend: the fitted ones, then
+    /// new ones between the end of the history and `t_max`, with deltas drawn
+    /// at the scale of the fitted ones.
     ///
-    /// `features` holds the point predictions of the additive and
-    /// multiplicative components, which are the same in every sample.
-    pub(super) fn sample_posterior_predictive(
-        &self,
-        df: &ProcessedData,
-        features: &FeaturePredictions,
-        params: &OptimizedParams,
+    /// Returns the changepoints and parameters to predict the sample's trend
+    /// with.
+    fn sample_changepoints(
+        t_max: f64,
         changepoints_t: &[f64],
-        y_scale: f64,
-    ) -> Result<PosteriorPredictiveSamples, Error> {
-        // TODO: handle multiple chains.
-        let n_iterations = 1;
-        let samples_per_iter = usize::max(
-            1,
-            (self.opts.uncertainty_samples as f64 / n_iterations as f64).ceil() as usize,
-        );
-        // We're going to generate `samples_per_iter * n_iterations` samples
-        // for each of the `n` timestamps we want to predict, grouped by
-        // timestamp since we need the percentiles of each timestamp's samples.
-        let n_timestamps = df.ds.len();
-        let n_samples = samples_per_iter * n_iterations;
-        let mut sim_values = PosteriorPredictiveSamples {
-            n_samples,
-            yhat: vec![0.0; n_timestamps * n_samples],
-            trend: vec![0.0; n_timestamps * n_samples],
-        };
-        // Use temporary buffers to avoid allocating a new Vec for each
-        // call to `sample_model`.
-        let (mut yhat, mut trend) = (
-            Vec::with_capacity(n_timestamps),
-            Vec::with_capacity(n_timestamps),
-        );
-        for i in 0..n_iterations {
-            for j in 0..samples_per_iter {
-                self.sample_model(
-                    df,
-                    params,
-                    changepoints_t,
-                    &features.additive.point,
-                    &features.multiplicative.point,
-                    y_scale,
-                    i,
-                    &mut yhat,
-                    &mut trend,
-                )?;
-                // We have to transpose things, unfortunately.
-                let sample = i * samples_per_iter + j;
-                for (t, (yhat, trend)) in yhat.iter().zip(&trend).enumerate() {
-                    sim_values.yhat[t * n_samples + sample] = *yhat;
-                    sim_values.trend[t * n_samples + sample] = *trend;
-                }
-            }
-        }
-        Ok(sim_values)
-    }
-
-    /// Simulate observations from the extrapolated model.
-    #[allow(clippy::too_many_arguments)]
-    fn sample_model(
-        &self,
-        df: &ProcessedData,
         params: &OptimizedParams,
-        changepoints_t: &[f64],
-        additive: &[f64],
-        multiplicative: &[f64],
-        y_scale: f64,
-        iteration: usize,
-        yhat_tmp: &mut Vec<f64>,
-        trend_tmp: &mut Vec<f64>,
-    ) -> Result<(), Error> {
-        yhat_tmp.clear();
-        trend_tmp.clear();
-        let n = df.ds.len();
-        *trend_tmp =
-            self.sample_predictive_trend(df, params, changepoints_t, y_scale, iteration)?;
-
-        let sigma = params.sigma_obs;
-        let dist = Normal::new(0.0, *sigma).expect("sigma must be non-negative");
-        let mut rng = rng();
-        let noise = (&mut rng).sample_iter(dist).take(n).map(|x| x * y_scale);
-
-        for yhat in izip!(trend_tmp, additive, multiplicative, noise)
-            .map(|(t, a, m, n)| *t * (1.0 + m) + a + n)
-        {
-            yhat_tmp.push(yhat);
-        }
-
-        Ok(())
-    }
-
-    fn sample_predictive_trend(
-        &self,
-        df: &ProcessedData,
-        params: &OptimizedParams,
-        changepoints_t: &[f64],
-        y_scale: f64,
-        _iteration: usize, // This will be used when we implement MCMC predictions.
-    ) -> Result<Vec<f64>, Error> {
+    ) -> (Vec<f64>, OptimizedParams) {
         let deltas = &params.delta;
-
-        let t_max = df.t.iter().copied().nanmax(true);
-
         let mut rng = rng();
 
         let n_changes = if t_max > 1.0 {
@@ -515,25 +478,15 @@ impl<O> Prophet<O> {
             .copied()
             .chain(changepoints_t_new)
             .collect_vec();
-        let all_deltas = deltas.iter().copied().chain(deltas_new).collect_vec();
-
-        // Predict the trend. Only `k`, `m` and `delta` are used, so leave
+        // Only `k`, `m` and `delta` are used to predict the trend, so leave
         // out the rest rather than copying the fitted trend for every sample.
-        let new_params = OptimizedParams {
-            delta: all_deltas,
+        let sample_params = OptimizedParams {
+            delta: deltas.iter().copied().chain(deltas_new).collect_vec(),
             beta: vec![],
             trend: vec![],
             ..*params
         };
-        let trend = self.predict_trend(
-            &df.t,
-            &df.cap_scaled,
-            &df.floor,
-            &all_changepoints_t,
-            &new_params,
-            y_scale,
-        )?;
-        Ok(trend.point)
+        (all_changepoints_t, sample_params)
     }
 }
 
@@ -565,7 +518,7 @@ mod test {
     use crate::{
         optimizer::{mock_optimizer::MockOptimizer, OptimizedParams},
         testdata::{daily_univariate_ts, train_test_splitn},
-        IncludeHistory, Prophet, ProphetOptions,
+        IncludeHistory, NativeOptimizer, Prophet, ProphetOptions,
     };
 
     #[test]
@@ -822,5 +775,39 @@ mod test {
                 "Upper bound should be greater than the point estimate"
             );
         }
+    }
+
+    #[test]
+    fn intervals_are_exact_in_the_history() {
+        let (train, _) = train_test_splitn(daily_univariate_ts(), 30);
+        let n_train = train.ds.len();
+        let opts = ProphetOptions {
+            interval_width: 0.9.try_into().unwrap(),
+            ..Default::default()
+        };
+        let mut prophet = Prophet::new(opts, NativeOptimizer::new());
+        prophet.fit(train, Default::default()).unwrap();
+        let future = prophet
+            .make_future_dataframe(30.try_into().unwrap(), IncludeHistory::Yes)
+            .unwrap();
+        let p = prophet.predict(future).unwrap();
+        let (lower, upper) = (p.yhat.lower.unwrap(), p.yhat.upper.unwrap());
+        let (trend_lower, trend_upper) = (p.trend.lower.unwrap(), p.trend.upper.unwrap());
+
+        // Every sample has the point trend in the history, so the interval of
+        // `yhat` is the observation noise: 1.645 sigma either side.
+        let noise = *prophet.optimized.as_ref().unwrap().sigma_obs
+            * prophet.scales.as_ref().unwrap().y_scale
+            * 1.6448536269514722;
+        for i in 0..n_train {
+            assert_eq!(trend_lower[i], p.trend.point[i]);
+            assert_eq!(trend_upper[i], p.trend.point[i]);
+            assert_approx_eq!(upper[i] - p.yhat.point[i], noise);
+            assert_approx_eq!(p.yhat.point[i] - lower[i], noise);
+        }
+        // After it the trend is sampled too, so the intervals widen.
+        let last = n_train + 29;
+        assert!(trend_upper[last] > trend_lower[last]);
+        assert!(upper[last] - lower[last] > 2.0 * noise);
     }
 }
