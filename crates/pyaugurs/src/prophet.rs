@@ -12,12 +12,7 @@ use pyo3::{
     types::{PyBool, PyDict, PyType},
 };
 
-use std::{
-    collections::HashMap,
-    ffi::CStr,
-    num::NonZeroU32,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{collections::HashMap, ffi::CStr, num::NonZeroU32};
 
 use augurs_prophet::{
     optimizer::{Data, InitialParams, OptimizeOpts, OptimizedParams},
@@ -199,6 +194,20 @@ fn optimize_opts(func: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Opt
 /// The name the `prophet` package knows `ProphetBackend` by.
 const BACKEND_NAME: &str = "AUGURS";
 
+/// Options of CmdStanPy's `optimize` that don't change the estimate, which
+/// `ProphetBackend.fit` accepts and ignores.
+const CMDSTANPY_ONLY_OPTIONS: [&str; 9] = [
+    "seed",
+    "output_dir",
+    "sig_figs",
+    "save_profile",
+    "save_iterations",
+    "show_console",
+    "refresh",
+    "time_fmt",
+    "timeout",
+];
+
 /// A Stan backend for the `prophet` package that fits models with augurs'
 /// native optimizer instead of Stan.
 ///
@@ -218,7 +227,8 @@ const BACKEND_NAME: &str = "AUGURS";
 /// L-BFGS fails and `newton_fallback` is set. Keyword arguments to
 /// `Prophet.fit` are those of `optimize_prophet`, plus `init` (custom
 /// initial values, used where they're valid) and `inits` (initial values
-/// used as given).
+/// used as given). CmdStanPy's options that don't change the estimate,
+/// such as `seed` and `show_console`, are ignored.
 ///
 /// Creating one calls `register_prophet_backend`, so that `cross_validation`
 /// and regressor models, which recreate the model by backend name, use it too.
@@ -296,6 +306,11 @@ impl ProphetBackend {
             Some(kwargs) => kwargs.copy()?,
             None => PyDict::new(py),
         };
+        for option in CMDSTANPY_ONLY_OPTIONS {
+            if kwargs.contains(option)? {
+                kwargs.del_item(option)?;
+            }
+        }
         let init = if let Some(inits) = kwargs.get_item("inits")? {
             kwargs.del_item("inits")?;
             inits.cast_into::<PyDict>()?
@@ -318,7 +333,7 @@ impl ProphetBackend {
         let params = match optimize(py, &init, &data, &opts) {
             Err(e) if self.newton_fallback && opts.algorithm != Some(Algorithm::Newton) => {
                 py.import("logging")?
-                    .call_method1("getLogger", ("augurs",))?
+                    .call_method1("getLogger", ("prophet.models",))?
                     .call_method1(
                         "warning",
                         (format!(
@@ -411,8 +426,6 @@ def register(backend):
     StanBackendEnum.get_backend_class = staticmethod(get_backend_class)
 "#;
 
-static BACKEND_REGISTERED: AtomicBool = AtomicBool::new(false);
-
 /// Let the `prophet` package find `ProphetBackend` by its name, `"AUGURS"`.
 ///
 /// Afterwards `Prophet(stan_backend="AUGURS")` works, and so do
@@ -423,9 +436,6 @@ static BACKEND_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// :raises ImportError: if `prophet` isn't installed.
 #[pyfunction]
 pub fn register_prophet_backend(py: Python<'_>) -> PyResult<()> {
-    if BACKEND_REGISTERED.load(Ordering::Relaxed) {
-        return Ok(());
-    }
     PyModule::from_code(
         py,
         REGISTER_BACKEND,
@@ -434,7 +444,6 @@ pub fn register_prophet_backend(py: Python<'_>) -> PyResult<()> {
     )?
     .getattr("register")?
     .call1((py.get_type::<ProphetBackend>(),))?;
-    BACKEND_REGISTERED.store(true, Ordering::Relaxed);
     Ok(())
 }
 

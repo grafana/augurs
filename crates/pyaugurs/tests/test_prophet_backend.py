@@ -67,7 +67,7 @@ def test_cross_validation():
 
 def test_newton_fallback(caplog):
     init, data, signal = stan_inputs(noise=0.01)
-    with caplog.at_level(logging.WARNING, logger="augurs"):
+    with caplog.at_level(logging.WARNING, logger="prophet.models"):
         params = ProphetBackend().fit(init, data)
     assert "Falling back to Newton" in caplog.text
     fitted = params["trend"][0] + data["X"] @ params["beta"][0]
@@ -102,6 +102,17 @@ def test_custom_inits():
     bad = dict(init, delta=np.zeros(7))
     with pytest.raises(RuntimeError):
         backend.fit(init, data, inits=bad)
+
+
+def test_ignores_cmdstanpy_options():
+    init, data, _ = stan_inputs()
+    backend = ProphetBackend()
+    np.testing.assert_array_equal(
+        backend.fit(init, data, seed=1, show_console=True, refresh=10)["trend"],
+        backend.fit(init, data)["trend"],
+    )
+    with pytest.raises(TypeError, match="unexpected keyword argument 'require_converged'"):
+        backend.fit(init, data, require_converged=False)
 
 
 def test_unknown_option():

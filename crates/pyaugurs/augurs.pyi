@@ -126,7 +126,8 @@ class ProphetBackend:
         """
         Fit the model's parameters. Takes the keyword arguments of
         `optimize_prophet`, plus `init` (custom initial values, used where
-        they're valid) and `inits` (initial values used as given). Returns
+        they're valid) and `inits` (initial values used as given), and ignores
+        CmdStanPy's options that don't change the estimate, such as `seed`. Returns
         `k`, `m`, `sigma_obs`, `delta`, `beta` and `trend` as arrays with one row.
         """
 
