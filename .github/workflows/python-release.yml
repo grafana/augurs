@@ -1,0 +1,62 @@
+# Python wheel release workflow for the `augurs` PyPI package.
+#
+# Publishes the wheels python.yml builds. It runs on:
+# - GitHub Release published (filtered to augurs-v* tags, created by release-plz)
+# - Manual workflow dispatch
+#
+# PyPI publishing uses trusted publishing (OIDC), so no PyPI token is stored.
+# The PyPI trusted publisher names this workflow and the `pypi` environment.
+
+name: Python Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to PyPI"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    # Only for the main augurs crate release, not augurs-core, augurs-prophet, etc.
+    if: >-
+      github.repository_owner == 'grafana' && (
+        github.event_name == 'workflow_dispatch' ||
+        startsWith(github.event.release.tag_name, 'augurs-v')
+      )
+    uses: ./.github/workflows/python.yml
+
+  release:
+    name: Publish to PyPI
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release' || inputs.publish
+    needs: build
+    # Restricted to `augurs-v*` tags and the `main` branch.
+    environment: pypi
+    permissions:
+      # Used for PyPI trusted publishing and to sign the attestation
+      id-token: write
+      # Used to generate artifact attestation
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Generate artifact attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "wheels-*/*"
+
+      # No MATURIN_PYPI_TOKEN: maturin uses PyPI trusted publishing (OIDC,
+      # via `id-token: write`) when it is unset.
+      - name: Publish to PyPI
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: upload
+          args: --non-interactive --skip-existing wheels-*/*
