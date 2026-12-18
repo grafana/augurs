@@ -1,7 +1,6 @@
 import initProphet, {
   Prophet,
 } from "./dist/@bsull/augurs/prophet.js";
-import { optimizer } from "./dist/@bsull/augurs-prophet-wasmstan/prophet-wasmstan.js";
 
 await initProphet();
 
@@ -12,7 +11,6 @@ self.onmessage = (e) => {
     y: data.y,
   };
   const prophet = new Prophet({
-    optimizer,
     uncertaintySamples: 500,
     intervalWidth: 0.8,
     ...(opts ?? {})
