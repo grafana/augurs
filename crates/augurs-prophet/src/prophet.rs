@@ -215,7 +215,7 @@ impl<O> Prophet<O> {
         if self.opts.uncertainty_samples > 0 {
             self.predict_uncertainty(
                 &df,
-                &features,
+                &seasonal_components,
                 params,
                 changepoints_t,
                 &mut yhat,

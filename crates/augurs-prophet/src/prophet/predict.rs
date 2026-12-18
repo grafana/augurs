@@ -7,7 +7,7 @@ use statrs::distribution::{Laplace, Normal, Poisson};
 
 use crate::{optimizer::OptimizedParams, Error, GrowthType, Prophet, TimestampSeconds};
 
-use super::prep::{ComponentName, Features, FeaturesFrame, Modes, ProcessedData};
+use super::prep::{ComponentName, Features, Modes, ProcessedData};
 
 /// The prediction for a feature.
 ///
@@ -110,10 +110,13 @@ pub enum IncludeHistory {
     No,
 }
 
+/// Samples of `yhat` and the trend, grouped by timestamp: the samples for
+/// timestamp `i` are at `i * n_samples..(i + 1) * n_samples`.
 #[derive(Debug)]
 pub(super) struct PosteriorPredictiveSamples {
-    pub(super) yhat: Vec<Vec<f64>>,
-    pub(super) trend: Vec<Vec<f64>>,
+    pub(super) n_samples: usize,
+    pub(super) yhat: Vec<f64>,
+    pub(super) trend: Vec<f64>,
 }
 
 impl<O> Prophet<O> {
@@ -160,33 +163,31 @@ impl<O> Prophet<O> {
         m: f64,
         changepoints_t: &'a [f64],
     ) -> impl Iterator<Item = f64> + 'a {
-        // `deltas_t` is a contiguous array with the changepoint delta to apply
-        // delta at each time point; it has a stride of `changepoints_t.len()`,
-        // since it's a 2D array in the numpy version.
-        let cp_zipped = deltas.iter().zip(changepoints_t);
-        let deltas_t = cp_zipped
-            .cartesian_product(t)
-            .map(|((delta, cp_t), t)| if cp_t <= t { *delta } else { 0.0 });
-
-        // Repeat each changepoint effect `n` times so we can zip it up.
-        let changepoints_repeated = changepoints_t
-            .iter()
-            .flat_map(|x| std::iter::repeat_n(*x, t.len()));
-        let indexes = (0..t.len()).cycle();
-        // `k_m_t` is a contiguous array where each element contains the rate and offset to
-        // apply at each time point.
-        let k_m_t = izip!(deltas_t, changepoints_repeated, indexes).fold(
-            vec![(k, m); t.len()],
-            |mut acc, (delta, cp_t, idx)| {
-                // Add the changepoint rate to the initial rate.
-                acc[idx].0 += delta;
-                // Add the changepoint offset to the initial offset where applicable.
-                acc[idx].1 += -cp_t * delta;
-                acc
-            },
-        );
-
-        izip!(t, k_m_t).map(|(t, (k, m))| t * k + m)
+        // The rate and offset in force after each changepoint, as running sums
+        // over the changepoints in time order, so each point needs only the
+        // number of changepoints at or before it rather than a pass over them all.
+        let mut changepoints =
+            izip!(changepoints_t.iter().copied(), deltas.iter().copied()).collect_vec();
+        changepoints.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut k_m = Vec::with_capacity(changepoints.len() + 1);
+        k_m.push((k, m));
+        for &(cp_t, delta) in &changepoints {
+            let (k, m) = k_m[k_m.len() - 1];
+            k_m.push((k + delta, m - cp_t * delta));
+        }
+        // `t` is normally sorted, so carry the count over from the previous
+        // point, starting again with a binary search when `t` goes backwards.
+        let mut n_before = 0;
+        t.iter().map(move |t| {
+            if n_before > 0 && changepoints[n_before - 1].0 > *t {
+                n_before = changepoints.partition_point(|(cp_t, _)| cp_t <= t);
+            }
+            while n_before < changepoints.len() && changepoints[n_before].0 <= *t {
+                n_before += 1;
+            }
+            let (k, m) = k_m[n_before];
+            t * k + m
+        })
     }
 
     fn piecewise_logistic<'a>(
@@ -330,7 +331,7 @@ impl<O> Prophet<O> {
     pub(super) fn predict_uncertainty(
         &self,
         df: &ProcessedData,
-        features: &Features,
+        features: &FeaturePredictions,
         params: &OptimizedParams,
         changepoints_t: &[f64],
         yhat: &mut FeaturePrediction,
@@ -347,18 +348,16 @@ impl<O> Prophet<O> {
         let mut trend_lower = Vec::with_capacity(df.ds.len());
         let mut trend_upper = Vec::with_capacity(df.ds.len());
 
-        for (yhat_samples, trend_samples) in
-            sim_values.yhat.iter_mut().zip(sim_values.trend.iter_mut())
+        let n_samples = sim_values.n_samples;
+        for (yhat_samples, trend_samples) in sim_values
+            .yhat
+            .chunks_exact_mut(n_samples)
+            .zip(sim_values.trend.chunks_exact_mut(n_samples))
         {
-            // Sort, since we need to find multiple percentiles.
-            yhat_samples
-                .sort_unstable_by(|a, b| a.partial_cmp(b).expect("found NaN in yhat sample"));
-            trend_samples
-                .sort_unstable_by(|a, b| a.partial_cmp(b).expect("found NaN in yhat sample"));
-            yhat_lower.push(percentile_of_sorted(yhat_samples, lower_p));
-            yhat_upper.push(percentile_of_sorted(yhat_samples, upper_p));
-            trend_lower.push(percentile_of_sorted(trend_samples, lower_p));
-            trend_upper.push(percentile_of_sorted(trend_samples, upper_p));
+            yhat_lower.push(percentile(yhat_samples, lower_p));
+            yhat_upper.push(percentile(yhat_samples, upper_p));
+            trend_lower.push(percentile(trend_samples, lower_p));
+            trend_upper.push(percentile(trend_samples, upper_p));
         }
         yhat.lower = Some(yhat_lower);
         yhat.upper = Some(yhat_upper);
@@ -368,10 +367,13 @@ impl<O> Prophet<O> {
     }
 
     /// Sample posterior predictive values from the model.
+    ///
+    /// `features` holds the point predictions of the additive and
+    /// multiplicative components, which are the same in every sample.
     pub(super) fn sample_posterior_predictive(
         &self,
         df: &ProcessedData,
-        features: &Features,
+        features: &FeaturePredictions,
         params: &OptimizedParams,
         changepoints_t: &[f64],
         y_scale: f64,
@@ -382,26 +384,15 @@ impl<O> Prophet<O> {
             1,
             (self.opts.uncertainty_samples as f64 / n_iterations as f64).ceil() as usize,
         );
-        let Features {
-            features,
-            component_columns,
-            ..
-        } = features;
         // We're going to generate `samples_per_iter * n_iterations` samples
-        // for each of the `n` timestamps we want to predict.
-        // We'll store these in a nested `Vec<Vec<f64>>`, where the outer
-        // vector is indexed by the timestamps and the inner vector is
-        // indexed by the samples, since we need to calculate the `p` percentile
-        // of the samples for each timestamp.
+        // for each of the `n` timestamps we want to predict, grouped by
+        // timestamp since we need the percentiles of each timestamp's samples.
         let n_timestamps = df.ds.len();
         let n_samples = samples_per_iter * n_iterations;
         let mut sim_values = PosteriorPredictiveSamples {
-            yhat: std::iter::repeat_with(|| Vec::with_capacity(n_samples))
-                .take(n_timestamps)
-                .collect_vec(),
-            trend: std::iter::repeat_with(|| Vec::with_capacity(n_samples))
-                .take(n_timestamps)
-                .collect_vec(),
+            n_samples,
+            yhat: vec![0.0; n_timestamps * n_samples],
+            trend: vec![0.0; n_timestamps * n_samples],
         };
         // Use temporary buffers to avoid allocating a new Vec for each
         // call to `sample_model`.
@@ -410,28 +401,26 @@ impl<O> Prophet<O> {
             Vec::with_capacity(n_timestamps),
         );
         for i in 0..n_iterations {
-            for _ in 0..samples_per_iter {
+            for j in 0..samples_per_iter {
                 self.sample_model(
                     df,
-                    features,
                     params,
                     changepoints_t,
-                    &component_columns.additive,
-                    &component_columns.multiplicative,
+                    &features.additive.point,
+                    &features.multiplicative.point,
                     y_scale,
                     i,
                     &mut yhat,
                     &mut trend,
                 )?;
                 // We have to transpose things, unfortunately.
-                for ((i, yhat), trend) in yhat.iter().enumerate().zip(&trend) {
-                    sim_values.yhat[i].push(*yhat);
-                    sim_values.trend[i].push(*trend);
+                let sample = i * samples_per_iter + j;
+                for (t, (yhat, trend)) in yhat.iter().zip(&trend).enumerate() {
+                    sim_values.yhat[t * n_samples + sample] = *yhat;
+                    sim_values.trend[t * n_samples + sample] = *trend;
                 }
             }
         }
-        debug_assert_eq!(sim_values.yhat.len(), n_timestamps);
-        debug_assert_eq!(sim_values.trend.len(), n_timestamps);
         Ok(sim_values)
     }
 
@@ -440,11 +429,10 @@ impl<O> Prophet<O> {
     fn sample_model(
         &self,
         df: &ProcessedData,
-        features: &FeaturesFrame,
         params: &OptimizedParams,
         changepoints_t: &[f64],
-        additive: &[i32],
-        multiplicative: &[i32],
+        additive: &[f64],
+        multiplicative: &[f64],
         y_scale: f64,
         iteration: usize,
         yhat_tmp: &mut Vec<f64>,
@@ -455,27 +443,14 @@ impl<O> Prophet<O> {
         let n = df.ds.len();
         *trend_tmp =
             self.sample_predictive_trend(df, params, changepoints_t, y_scale, iteration)?;
-        let beta = &params.beta;
-        let mut xb_a = vec![0.0; n];
-        for (feature, b, a) in izip!(&features.data, beta, additive) {
-            for (p, x) in izip!(&mut xb_a, feature) {
-                *p += x * b * *a as f64;
-            }
-        }
-        xb_a.iter_mut().for_each(|x| *x *= y_scale);
-        let mut xb_m = vec![0.0; n];
-        for (feature, b, m) in izip!(&features.data, beta, multiplicative) {
-            for (p, x) in izip!(&mut xb_m, feature) {
-                *p += x * b * *m as f64;
-            }
-        }
 
         let sigma = params.sigma_obs;
         let dist = Normal::new(0.0, *sigma).expect("sigma must be non-negative");
         let mut rng = rng();
         let noise = (&mut rng).sample_iter(dist).take(n).map(|x| x * y_scale);
 
-        for yhat in izip!(trend_tmp, &xb_a, &xb_m, noise).map(|(t, a, m, n)| *t * (1.0 + m) + a + n)
+        for yhat in izip!(trend_tmp, additive, multiplicative, noise)
+            .map(|(t, a, m, n)| *t * (1.0 + m) + a + n)
         {
             yhat_tmp.push(yhat);
         }
@@ -542,10 +517,13 @@ impl<O> Prophet<O> {
             .collect_vec();
         let all_deltas = deltas.iter().copied().chain(deltas_new).collect_vec();
 
-        // Predict the trend.
+        // Predict the trend. Only `k`, `m` and `delta` are used, so leave
+        // out the rest rather than copying the fitted trend for every sample.
         let new_params = OptimizedParams {
             delta: all_deltas,
-            ..params.clone()
+            beta: vec![],
+            trend: vec![],
+            ..*params
         };
         let trend = self.predict_trend(
             &df.t,
@@ -559,27 +537,23 @@ impl<O> Prophet<O> {
     }
 }
 
-// Taken from the Rust compiler's test suite:
-// https://github.com/rust-lang/rust/blob/917b0b6c70f078cb08bbb0080c9379e4487353c3/library/test/src/stats.rs#L258-L280.
-fn percentile_of_sorted(sorted_samples: &[f64], pct: f64) -> f64 {
-    assert!(!sorted_samples.is_empty());
-    if sorted_samples.len() == 1 {
-        return sorted_samples[0];
-    }
-    let zero: f64 = 0.0;
-    assert!(zero <= pct);
-    let hundred = 100_f64;
-    assert!(pct <= hundred);
-    if pct == hundred {
-        return sorted_samples[sorted_samples.len() - 1];
-    }
-    let length = (sorted_samples.len() - 1) as f64;
-    let rank = (pct / hundred) * length;
+/// The `pct` percentile of `samples`, interpolating linearly between the
+/// two closest ranks like numpy's default.
+///
+/// Reorders `samples`: a selection is cheaper than sorting them.
+fn percentile(samples: &mut [f64], pct: f64) -> f64 {
+    assert!(!samples.is_empty());
+    assert!((0.0..=100.0).contains(&pct));
+    let rank = pct / 100.0 * (samples.len() - 1) as f64;
     let lrank = rank.floor();
+    let (_, &mut lo, above) = samples.select_nth_unstable_by(lrank as usize, |a, b| {
+        a.partial_cmp(b).expect("found NaN in sample")
+    });
     let d = rank - lrank;
-    let n = lrank as usize;
-    let lo = sorted_samples[n];
-    let hi = sorted_samples[n + 1];
+    if d == 0.0 {
+        return lo;
+    }
+    let hi = above.iter().copied().fold(f64::INFINITY, f64::min);
     lo + (hi - lo) * d
 }
 
@@ -618,6 +592,29 @@ mod test {
         for (a, b) in y.iter().zip(y_true) {
             assert_approx_eq!(a, b);
         }
+
+        // Neither the times nor the changepoints need to be in order.
+        let t_shuffled = [9.0, 2.0, 10.0, 4.0, 0.0, 8.0, 5.0, 7.0, 1.0, 6.0, 3.0];
+        let y = Prophet::<()>::piecewise_linear(&t_shuffled, &[0.5, 0.4], k, m, &[8.0, 4.0])
+            .collect_vec();
+        for (a, t) in y.iter().zip(t_shuffled) {
+            assert_approx_eq!(a, y_true[t as usize]);
+        }
+    }
+
+    #[test]
+    fn percentile() {
+        let samples = [3.0, -1.0, 7.5, 2.0, 2.0, 10.0, 0.5, 4.0];
+        for (pct, expected) in [
+            (0.0, -1.0),
+            (2.5, -1.0 + 1.5 * 0.175),
+            (50.0, 2.5),
+            (97.5, 7.5 + 2.5 * 0.825),
+            (100.0, 10.0),
+        ] {
+            assert_approx_eq!(super::percentile(&mut samples.clone(), pct), expected);
+        }
+        assert_eq!(super::percentile(&mut [4.0], 97.5), 4.0);
     }
 
     #[test]
