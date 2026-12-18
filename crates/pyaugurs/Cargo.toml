@@ -27,11 +27,15 @@ augurs-forecaster.workspace = true
 augurs-mstl.workspace = true
 augurs-prophet = { workspace = true, features = ["serde"] }
 augurs-seasons.workspace = true
-mimalloc = { version = "0.1.48", default-features = false }
 numpy = "0.30.0"
 pyo3 = { version = "0.30.0", features = ["abi3-py310", "extension-module"] }
 serde_json.workspace = true
 tracing = { version = "0.1.37", features = ["log"] }
+
+# Only where glibc is the system allocator, and only on x86_64: the other
+# manylinux2014 wheels are built with GCC 4.8, which can't compile mimalloc.
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dependencies]
+mimalloc = { version = "0.1.48", default-features = false }
 
 [lints]
 workspace = true

@@ -8,12 +8,13 @@
 use numpy::{PyArray1, ToPyArray};
 use pyo3::prelude::*;
 
-/// Rust allocations in this extension use mimalloc rather than the system
-/// allocator. glibc's allocator returns freed memory at the top of the heap
-/// to the OS once it exceeds a threshold, so a loop of model fits, each
-/// allocating and freeing a few megabytes, page faults the same memory back
-/// in on every fit: about a fifth of the time of a long Prophet fit. mimalloc
-/// keeps that memory for reuse.
+/// On x86_64 Linux with glibc, Rust allocations in this extension use mimalloc
+/// rather than the system allocator. glibc's allocator returns freed memory at
+/// the top of the heap to the OS once it exceeds a threshold, so a loop of
+/// model fits, each allocating and freeing a few megabytes, page faults the
+/// same memory back in on every fit: about a fifth of the time of a long
+/// Prophet fit. mimalloc keeps that memory for reuse.
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
