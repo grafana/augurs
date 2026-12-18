@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(python)* add augurs.Prophet and serde for fitted Prophet models ([#607](https://github.com/grafana/augurs/pull/607))
 - *(prophet)* add a pure Rust NativeOptimizer and make it the default ([#606](https://github.com/grafana/augurs/pull/606))
 
+## `augurs` - [0.11.1](https://github.com/grafana/augurs/compare/augurs-v0.11.0...augurs-v0.11.1) - 2026-12-18
+
+### Added
+- *(prophet)* add a pure Rust NativeOptimizer and make it the default ([#606](https://github.com/grafana/augurs/pull/606))
+
+## `augurs-prophet` - [0.11.1](https://github.com/grafana/augurs/compare/augurs-prophet-v0.11.0...augurs-prophet-v0.11.1) - 2026-12-18
+
+### Added
+- *(python)* add augurs.Prophet and serde for fitted Prophet models ([#607](https://github.com/grafana/augurs/pull/607))
+- *(prophet)* add a pure Rust NativeOptimizer and make it the default ([#606](https://github.com/grafana/augurs/pull/606))
+
 ## `augurs-seasons` - [0.11.0](https://github.com/grafana/augurs/compare/augurs-seasons-v0.10.3...augurs-seasons-v0.11.0) - 2026-12-17
 
 ### Other
