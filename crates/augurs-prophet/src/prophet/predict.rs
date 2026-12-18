@@ -419,7 +419,8 @@ impl<O> Prophet<O> {
     ///
     /// `draws` are the parameters to simulate from: the fitted ones, or the
     /// MCMC draws, each simulated `uncertainty_samples / draws.len()` times,
-    /// rounded up.
+    /// rounded up. So, as in Prophet, each draw is simulated at least once,
+    /// even with fewer `uncertainty_samples` than draws.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn predict_uncertainty(
         &self,

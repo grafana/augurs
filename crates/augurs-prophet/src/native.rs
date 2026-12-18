@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 
-use rand::{rngs::StdRng, SeedableRng};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::{
     nuts,
@@ -126,16 +126,25 @@ impl Optimizer for NativeOptimizer {
                 "adapt_delta must be between 0 and 1, got {delta}"
             )));
         }
+        let (chains, max_depth) = (opts.chains.unwrap_or(4), opts.max_treedepth.unwrap_or(10));
+        if chains == 0 || max_depth == 0 {
+            return Err(Error::static_str(
+                "chains and max_treedepth must be positive",
+            ));
+        }
         let settings = nuts::Settings {
             warmup: opts.warmup.unwrap_or(1000),
             samples: opts.samples.unwrap_or(1000),
-            max_depth: opts.max_treedepth.unwrap_or(10).max(1),
+            max_depth,
             delta,
         };
-        let seed = opts.seed.unwrap_or_else(rand::random);
-        let chains = run_chains(opts.chains.unwrap_or(4).max(1), |chain| {
+        // Seed each chain from a generator seeded with `seed`, so runs with
+        // different seeds don't share chains.
+        let mut seeds = StdRng::seed_from_u64(opts.seed.unwrap_or_else(rand::random));
+        let seeds = (0..chains).map(|_| seeds.next_u64()).collect::<Vec<_>>();
+        let chains = run_chains(chains, |chain| {
             let mut model = model.clone();
-            let rng = StdRng::seed_from_u64(seed.wrapping_add(u64::from(chain)));
+            let rng = StdRng::seed_from_u64(seeds[chain as usize]);
             // `Error` isn't `Send`, so errors cross the thread boundary as strings.
             nuts::sample(
                 move |x: &[f64], g: &mut [f64]| model.eval(x, g),

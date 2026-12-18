@@ -231,10 +231,17 @@ pub struct SampleOpts {
     pub chains: Option<u32>,
     /// The number of warmup (adaptation) iterations in each chain, whose
     /// draws are discarded. Defaults to 1000.
+    ///
+    /// As in Stan, with fewer than 150 (too few for the adaptation's three
+    /// stages) only the step size is adapted, not the metric, so sampling is
+    /// slower.
     pub warmup: Option<u32>,
     /// The number of draws from each chain. Defaults to 1000.
     pub samples: Option<u32>,
-    /// The random seed. Defaults to a random one.
+    /// The random seed of the sampler. Defaults to a random one.
+    ///
+    /// Predictions' intervals are simulated with other random numbers, so
+    /// with a seed the draws are reproducible but intervals vary slightly.
     pub seed: Option<u64>,
     /// The average acceptance statistic that step size adaptation aims for,
     /// between 0 and 1. Raising it towards 1 gives smaller steps, which can
