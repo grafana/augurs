@@ -385,7 +385,7 @@ pub struct ProphetOptions {
     /// components model, unless overridden in each individual
     /// holiday's input.
     ///
-    /// Defaults to `100.0`.
+    /// Defaults to `10.0`, as in Prophet.
     pub holidays_prior_scale: PositiveFloat,
 
     /// How to model holidays.
@@ -412,7 +412,7 @@ impl Default for ProphetOptions {
             uncertainty_samples: 1000,
             scaling: Scaling::AbsMax,
             holidays: HashMap::new(),
-            holidays_prior_scale: 100.0.try_into().unwrap(),
+            holidays_prior_scale: 10.0.try_into().unwrap(),
             holidays_mode: None,
         }
     }

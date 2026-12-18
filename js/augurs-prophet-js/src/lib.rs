@@ -1221,7 +1221,7 @@ pub struct Options {
     /// components model, unless overridden in each individual
     /// holiday's input.
     ///
-    /// Defaults to `100.0`.
+    /// Defaults to `10.0`, as in Prophet.
     #[tsify(optional)]
     pub holidays_prior_scale: Option<f64>,
 
