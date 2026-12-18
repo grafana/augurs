@@ -263,6 +263,7 @@ impl<O> Prophet<O> {
             additive: seasonal_components.additive,
             multiplicative: seasonal_components.multiplicative,
             holidays: seasonal_components.holidays,
+            holidays_total: seasonal_components.holidays_total,
             seasonalities: seasonal_components.seasonalities,
             regressors: seasonal_components.regressors,
         })
@@ -920,7 +921,12 @@ mod test_holidays {
         let data = daily_univariate_ts();
         let mut prophet = Prophet::new(opts, MockOptimizer::new());
         prophet.fit(data, Default::default()).unwrap();
-        prophet.predict(None).unwrap();
+        let predictions = prophet.predict(None).unwrap();
+        // With one holiday, the total is that holiday.
+        assert_eq!(
+            predictions.holidays_total.unwrap().point,
+            predictions.holidays["bens-bday"].point
+        );
     }
 }
 

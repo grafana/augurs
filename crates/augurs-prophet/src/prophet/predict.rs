@@ -46,6 +46,8 @@ pub(super) struct FeaturePredictions {
     pub(super) multiplicative: FeaturePrediction,
     /// Mapping from holiday name to the contribution of that holiday.
     pub(super) holidays: HashMap<String, FeaturePrediction>,
+    /// The combined contribution of all holidays, if there are any.
+    pub(super) holidays_total: Option<FeaturePrediction>,
     /// Mapping from regressor name to the contribution of that regressor.
     pub(super) regressors: HashMap<String, FeaturePrediction>,
     /// Mapping from seasonality name to the contribution of that seasonality.
@@ -96,6 +98,10 @@ pub struct Predictions {
 
     /// Mapping from holiday name to that holiday's contribution.
     pub holidays: HashMap<String, FeaturePrediction>,
+
+    /// The combined contribution of all holidays, Prophet's `holidays`
+    /// column, if the model has any holidays.
+    pub holidays_total: Option<FeaturePrediction>,
 
     /// Mapping from seasonality name to that seasonality's contribution.
     pub seasonalities: HashMap<String, FeaturePrediction>,
@@ -269,6 +275,15 @@ impl<O> Prophet<O> {
                 false,
             ),
             holidays: predict_feature(&component_columns.holidays, ComponentName::Holiday),
+            holidays_total: component_columns.all_holidays.contains(&1).then(|| {
+                Self::predict_feature(
+                    &component_columns.all_holidays,
+                    &features.data,
+                    &params.beta,
+                    y_scale,
+                    modes.additive.contains(&ComponentName::Holidays),
+                )
+            }),
             seasonalities: predict_feature(
                 &component_columns.seasonalities,
                 ComponentName::Seasonality,
@@ -389,6 +404,10 @@ impl<O> Prophet<O> {
             false,
             &mut components.multiplicative,
         );
+        if let Some(total) = &mut components.holidays_total {
+            let additive = modes.additive.contains(&ComponentName::Holidays);
+            set(&columns.all_holidays, additive, total);
+        }
         let named = [
             (
                 &columns.holidays,

@@ -975,22 +975,8 @@ impl Prophet {
         set("trend", predictions.trend, false)?;
         set("additive_terms", predictions.additive, true)?;
         set("multiplicative_terms", predictions.multiplicative, true)?;
-        if !predictions.holidays.is_empty() {
-            let mut total = vec![0.0; predictions.ds.len()];
-            for holiday in predictions.holidays.values() {
-                total
-                    .iter_mut()
-                    .zip(&holiday.point)
-                    .for_each(|(t, x)| *t += x);
-            }
-            let total = FeaturePrediction {
-                point: total,
-                lower: None,
-                upper: None,
-            };
-            // With MCMC, its bounds would need its value under each draw,
-            // which augurs-prophet doesn't predict, so leave them out.
-            set("holidays", total, slf.inner.samples().is_none())?;
+        if let Some(total) = predictions.holidays_total {
+            set("holidays", total, true)?;
         }
         for (name, p) in predictions
             .seasonalities

@@ -61,9 +61,24 @@ def test_mcmc_round_trip():
 
 
 def test_mcmc_holidays_total():
-    # The total of the holidays has no bounds with MCMC: they'd need its value under each draw.
+    # The total of the holidays gets bounds from the draws, as in Prophet.
     df = daily_df()
-    holidays = pd.DataFrame({"holiday": "h", "ds": pd.to_datetime(["2024-03-01", "2024-09-01"])})
-    pred = Prophet(holidays=holidays, mcmc_samples=100).fit(df, seed=1).predict()
-    assert "h_lower" in pred and "holidays" in pred
-    assert "holidays_lower" not in pred
+    holidays = pd.DataFrame(
+        {
+            "holiday": ["a", "a", "b"],
+            "ds": pd.to_datetime(["2024-03-01", "2024-09-01", "2024-06-01"]),
+            "lower_window": [-1, -1, 0],
+            "upper_window": [1, 1, 2],
+        }
+    )
+    stan = prophet.Prophet(holidays=holidays, mcmc_samples=300)
+    stan = stan.fit(df, seed=1, show_progress=False).predict(df[["ds"]])
+    native = Prophet(holidays=holidays, mcmc_samples=300).fit(df, seed=1).predict()
+    y_range = df["y"].max() - df["y"].min()
+    np.testing.assert_allclose(native["holidays"], stan["holidays"], atol=0.01 * y_range)
+    for bound in ["_lower", "_upper"]:
+        np.testing.assert_allclose(
+            native["holidays" + bound], stan["holidays" + bound], atol=0.05 * y_range
+        )
+    on_holiday = native["holidays_upper"] > native["holidays_lower"]
+    assert on_holiday.sum() == 9
