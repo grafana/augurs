@@ -130,6 +130,58 @@ def test_invalid_holidays(holidays, match):
         Prophet(holidays=pd.DataFrame(holidays))
 
 
+def test_non_string_holiday_names():
+    with pytest.raises(TypeError, match="holiday names must be strings"):
+        Prophet(holidays=pd.DataFrame({"holiday": [1], "ds": pd.to_datetime(["2021-03-01"])}))
+
+
+def one_holiday(name):
+    return pd.DataFrame({"holiday": [name], "ds": pd.to_datetime(["2021-03-01"])})
+
+
+@pytest.mark.parametrize(
+    "build, match",
+    [
+        # `predict` returns components in columns of their names, so like
+        # Prophet, reject names that would overwrite another column.
+        (lambda: Prophet(holidays=one_holiday("yhat")), "Name 'yhat' is reserved."),
+        (lambda: Prophet().add_regressor("trend_lower"), "Name 'trend_lower' is reserved."),
+        (lambda: Prophet().add_seasonality("holidays", 30.5, 3), "Name 'holidays' is reserved."),
+        (lambda: Prophet().add_regressor("a_delim_b"), "cannot contain"),
+        (lambda: Prophet(holidays=one_holiday("a")).add_regressor("a"), "already used for a holiday"),
+        (lambda: Prophet().add_seasonality("m", 30.5, 3).add_regressor("m"), "already used for a seasonality"),
+        (lambda: Prophet().add_regressor("x").add_seasonality("x", 30.5, 3), "already used for an added regressor"),
+    ],
+)
+def test_invalid_names(build, match):
+    with pytest.raises(ValueError, match=match):
+        build()
+
+
+def test_concurrent_predict_with_country_holidays():
+    from concurrent.futures import ThreadPoolExecutor
+
+    model = Prophet(uncertainty_samples=0).add_country_holidays("US").fit(daily_df())
+    future = pd.DataFrame({"ds": pd.date_range("2024-01-01", "2024-12-31", freq="D")})
+    expected = model.predict(future)["yhat"]
+    with ThreadPoolExecutor(4) as pool:
+        for pred in pool.map(lambda _: model.predict(future), range(16)):
+            np.testing.assert_array_equal(pred["yhat"], expected)
+
+
+def test_unfitted_round_trip_keeps_holidays():
+    # The holidays given to the constructor survive, to combine with a
+    # country's added after loading.
+    df = daily_df()
+    extra = pd.DataFrame({"holiday": "launch", "ds": pd.to_datetime(["2022-06-01"])})
+    future = pd.DataFrame({"ds": pd.date_range("2024-01-01", "2024-12-31", freq="D")})
+    loaded = Prophet.from_json(Prophet(holidays=extra, uncertainty_samples=0).to_json())
+    native = loaded.add_country_holidays("US").fit(df).predict(future)
+    direct = Prophet(holidays=extra, uncertainty_samples=0).add_country_holidays("US").fit(df).predict(future)
+    assert "launch" in native
+    np.testing.assert_allclose(native["yhat"], direct["yhat"], rtol=1e-12)
+
+
 def test_country_holidays_errors():
     with pytest.raises(AttributeError, match="not currently supported"):
         Prophet().add_country_holidays("Atlantis")

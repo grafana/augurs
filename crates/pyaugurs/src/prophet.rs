@@ -470,19 +470,19 @@ pub struct Prophet {
     /// Whether `fit` has been called, even if it failed: fitting adds the
     /// automatic seasonalities to the model, so it can only be done once.
     fit_called: bool,
-    /// The country given to `add_country_holidays`, with the `holidays`
-    /// rows given to the constructor, which are combined with the country's
-    /// holidays for the years being fitted or predicted.
-    country_holidays: Option<CountryHolidays>,
+    /// The country given to `add_country_holidays`, whose holidays are
+    /// combined with `holiday_rows` for the years being fitted or predicted.
+    country_holidays: Option<String>,
     /// The `holidays` rows given to the constructor.
     holiday_rows: Vec<HolidayRow>,
 }
 
-/// The country given to `add_country_holidays`, as stored by `to_json`.
-#[derive(Debug, Serialize, Deserialize)]
-struct CountryHolidays {
-    country: String,
-    holidays: Vec<HolidayRow>,
+/// What a component's name is for, when checking it with `validate_name`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Component {
+    Holiday,
+    Seasonality,
+    Regressor,
 }
 
 /// A row of a Prophet `holidays` table.
@@ -559,6 +559,9 @@ impl Prophet {
                 }
             }
         }
+        for row in &holiday_rows {
+            validate_reserved(&row.holiday)?;
+        }
         let mut opts: augurs_prophet::ProphetOptions = o.into();
         opts.holidays = holidays(&holiday_rows, *opts.holidays_prior_scale)?;
         Ok(Self {
@@ -588,18 +591,14 @@ impl Prophet {
         }
         // Check the country exists.
         country_holiday_rows(slf.py(), &country_name, &[])?;
-        let holidays = slf.holiday_rows.clone();
-        slf.country_holidays = Some(CountryHolidays {
-            country: country_name,
-            holidays,
-        });
+        slf.country_holidays = Some(country_name);
         Ok(slf)
     }
 
     /// The country given to `add_country_holidays`, if any.
     #[getter]
     fn country_holidays(&self) -> Option<&str> {
-        self.country_holidays.as_ref().map(|c| c.country.as_str())
+        self.country_holidays.as_deref()
     }
 
     /// Add a seasonal component with the given period and number of Fourier terms.
@@ -622,6 +621,10 @@ impl Prophet {
         mode: Option<&Bound<'py, PyAny>>,
         condition_name: Option<String>,
     ) -> PyResult<PyRefMut<'py, Self>> {
+        // Like Prophet, allow replacing the automatic seasonalities.
+        if !["daily", "weekly", "yearly"].contains(&name.as_str()) {
+            slf.validate_name(&name, Component::Seasonality)?;
+        }
         let fourier_order = NonZeroU32::new(fourier_order)
             .ok_or_else(|| PyValueError::new_err("fourier_order must be positive"))?;
         let mut seasonality = Seasonality::new(positive(period)?, fourier_order);
@@ -657,6 +660,7 @@ impl Prophet {
         standardize: Option<&Bound<'py, PyAny>>,
         mode: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.validate_name(&name, Component::Regressor)?;
         let mode = match mode {
             Some(mode) => feature_mode("mode", mode)?,
             None => slf.inner.opts().seasonality_mode,
@@ -715,7 +719,9 @@ impl Prophet {
             .zip(&y)
             .filter_map(|(&ds, y)| (!y.is_nan()).then_some(ds))
             .collect::<Vec<_>>();
-        slf.set_holidays(&years_with_data)?;
+        if let Some(holidays) = slf.holidays_for(&years_with_data)? {
+            slf.inner.opts_mut().holidays = holidays;
+        }
         let mut data = TrainingData::new(ds, y).map_err(prophet_error)?;
         if let Some(cap) = optional_column(df, "cap")? {
             data = data.with_cap(cap).map_err(prophet_error)?;
@@ -751,30 +757,27 @@ impl Prophet {
     ///                       left out and the model was loaded without its history.
     #[pyo3(signature = (df=None))]
     fn predict<'py>(
-        slf: &Bound<'py, Self>,
+        slf: PyRef<'py, Self>,
         df: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let py = slf.py();
-        let data = df.map(|df| slf.borrow().prediction_data(df)).transpose()?;
-        let predictions = match &data {
-            // The model has the country's holidays for the training years;
-            // use those for the years being predicted, then put them back.
-            Some(data) if slf.borrow().country_holidays.is_some() => {
-                let ds = data.ds.clone();
-                let mut this = slf.borrow_mut();
-                let training_holidays = this.set_holidays(&ds)?;
-                let inner = &this.inner;
-                let predictions = py.detach(|| inner.predict(data.clone()));
-                if let Some(holidays) = training_holidays {
-                    this.inner.opts_mut().holidays = holidays;
-                }
-                predictions
+        let data = df.map(|df| slf.prediction_data(df)).transpose()?;
+        let holidays = match &data {
+            Some(data) => slf.holidays_for(&data.ds)?,
+            None => None,
+        };
+        let inner = &slf.inner;
+        let predictions = match holidays {
+            // The model has the country's holidays for the training years:
+            // predict with a copy that has them for the years being predicted.
+            // ponytail: copies the model's training data on each predict;
+            // pass the holidays to `predict` if that shows up in profiles.
+            Some(holidays) => {
+                let mut model = inner.clone();
+                model.opts_mut().holidays = holidays;
+                py.detach(|| model.predict(data))
             }
-            _ => {
-                let this = slf.borrow();
-                let inner = &this.inner;
-                py.detach(|| inner.predict(data))
-            }
+            None => py.detach(|| inner.predict(data)),
         }
         .map_err(prophet_error)?;
 
@@ -784,7 +787,7 @@ impl Prophet {
         // Like Prophet, give the components bounds when there are
         // uncertainty samples; they're the point estimates, as the
         // components' coefficients are point estimates.
-        let bounds = slf.borrow().inner.opts().uncertainty_samples > 0;
+        let bounds = slf.inner.opts().uncertainty_samples > 0;
         let set = |name: &str, p: FeaturePrediction, component: bool| -> PyResult<()> {
             let (lower, upper) = match (p.lower, p.upper) {
                 (Some(lower), Some(upper)) => (Some(lower), Some(upper)),
@@ -849,10 +852,16 @@ impl Prophet {
                 *trend = serde_json::Value::Array(vec![]);
             }
         }
-        if let (Some(country), Some(fields)) = (&self.country_holidays, value.as_object_mut()) {
-            let country =
-                serde_json::to_value(country).map_err(|e| PyValueError::new_err(e.to_string()))?;
-            fields.insert("country_holidays".to_string(), country);
+        // The constructor's holiday rows are kept for `add_country_holidays`.
+        if let Some(fields) = value.as_object_mut() {
+            if let Some(country) = &self.country_holidays {
+                fields.insert("country_holidays".to_string(), country.as_str().into());
+            }
+            if !self.holiday_rows.is_empty() {
+                let rows = serde_json::to_value(&self.holiday_rows)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                fields.insert("holiday_rows".to_string(), rows);
+            }
         }
         Ok(value.to_string())
     }
@@ -867,15 +876,15 @@ impl Prophet {
             PyValueError::new_err(format!("invalid Prophet model JSON: {e}"))
         };
         let mut value: serde_json::Value = serde_json::from_str(json).map_err(invalid)?;
-        let country_holidays: Option<CountryHolidays> = value
-            .as_object_mut()
-            .and_then(|fields| fields.remove("country_holidays"))
+        let mut take = |key: &str| value.as_object_mut().and_then(|fields| fields.remove(key));
+        let country_holidays = take("country_holidays")
             .map(serde_json::from_value)
             .transpose()
             .map_err(invalid)?;
-        let holiday_rows = country_holidays
-            .as_ref()
-            .map(|c| c.holidays.clone())
+        let holiday_rows = take("holiday_rows")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(invalid)?
             .unwrap_or_default();
         Ok(Self {
             inner: serde_json::from_value(value).map_err(invalid)?,
@@ -890,22 +899,38 @@ impl Prophet {
 type ExtraColumns = (HashMap<String, Vec<f64>>, HashMap<String, Vec<bool>>);
 
 impl Prophet {
-    /// With country holidays, set the model's holidays to those given to the
-    /// constructor plus the country's holidays in the years of `ds`.
-    ///
-    /// Returns the holidays the model had.
-    fn set_holidays(&mut self, ds: &[i64]) -> PyResult<Option<HashMap<String, Holiday>>> {
+    /// With country holidays, the holidays given to the constructor plus the
+    /// country's holidays in the years of `ds`.
+    fn holidays_for(&self, ds: &[i64]) -> PyResult<Option<HashMap<String, Holiday>>> {
         let Some(country) = &self.country_holidays else {
             return Ok(None);
         };
-        let mut rows = country.holidays.clone();
-        rows.extend(Python::attach(|py| {
-            country_holiday_rows(py, &country.country, ds)
-        })?);
-        let holidays = holidays(&rows, *self.inner.opts().holidays_prior_scale)?;
-        Ok(Some(std::mem::replace(
-            &mut self.inner.opts_mut().holidays,
-            holidays,
+        let mut rows = self.holiday_rows.clone();
+        rows.extend(Python::attach(|py| country_holiday_rows(py, country, ds))?);
+        holidays(&rows, *self.inner.opts().holidays_prior_scale).map(Some)
+    }
+
+    /// Check a component's name as Prophet's `validate_column_name` does,
+    /// since `predict` returns each component in a column of that name.
+    fn validate_name(&self, name: &str, component: Component) -> PyResult<()> {
+        validate_reserved(name)?;
+        let used_for = if component != Component::Holiday
+            && self.holiday_rows.iter().any(|row| row.holiday == name)
+        {
+            "a holiday"
+        } else if component != Component::Seasonality
+            && self.inner.seasonality_names().any(|n| n == name)
+        {
+            "a seasonality"
+        } else if component != Component::Regressor
+            && self.inner.regressor_names().any(|n| n == name)
+        {
+            "an added regressor"
+        } else {
+            return Ok(());
+        };
+        Err(PyValueError::new_err(format!(
+            "Name '{name}' already used for {used_for}."
         )))
     }
 
@@ -943,6 +968,36 @@ impl Prophet {
     }
 }
 
+/// Reject a component name Prophet reserves.
+fn validate_reserved(name: &str) -> PyResult<()> {
+    const RESERVED: [&str; 11] = [
+        "trend",
+        "additive_terms",
+        "daily",
+        "weekly",
+        "yearly",
+        "holidays",
+        "zeros",
+        "extra_regressors_additive",
+        "yhat",
+        "extra_regressors_multiplicative",
+        "multiplicative_terms",
+    ];
+    if name.contains("_delim_") {
+        return Err(PyValueError::new_err("Name cannot contain \"_delim_\""));
+    }
+    let base = name
+        .strip_suffix("_lower")
+        .or_else(|| name.strip_suffix("_upper"))
+        .unwrap_or(name);
+    if RESERVED.contains(&base)
+        || ["ds", "y", "cap", "floor", "y_scaled", "cap_scaled"].contains(&name)
+    {
+        return Err(PyValueError::new_err(format!("Name '{name}' is reserved.")));
+    }
+    Ok(())
+}
+
 /// The rows of a Prophet `holidays` table, validated as Prophet does.
 fn holiday_rows_from(df: &Bound<'_, PyAny>) -> PyResult<Vec<HolidayRow>> {
     if !(df.contains("ds")? && df.contains("holiday")?) {
@@ -955,9 +1010,14 @@ fn holiday_rows_from(df: &Bound<'_, PyAny>) -> PyResult<Vec<HolidayRow>> {
         .get_item("holiday")?
         .try_iter()?
         .map(|name| {
-            name?
-                .extract::<String>()
-                .map_err(|_| PyValueError::new_err("Found a NaN in holidays dataframe."))
+            let name = name?;
+            name.extract::<String>().map_err(|_| {
+                if name.is_none() || name.extract::<f64>().is_ok_and(f64::is_nan) {
+                    PyValueError::new_err("Found a NaN in holidays dataframe.")
+                } else {
+                    PyTypeError::new_err("holiday names must be strings")
+                }
+            })
         })
         .collect::<PyResult<Vec<_>>>()?;
     let n = names.len();
