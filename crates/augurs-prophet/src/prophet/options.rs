@@ -68,9 +68,8 @@ pub enum Scaling {
 
 /// How to do parameter estimation.
 ///
-/// Note: for now, only MLE/MAP estimation is supported, i.e. there
-/// is no support for MCMC sampling. This will be added in the future!
-/// The enum will be marked as `non_exhaustive` until that point.
+/// For full Bayesian inference with MCMC sampling, fit the model with
+/// [`Prophet::fit_mcmc`](crate::Prophet::fit_mcmc) instead.
 #[derive(Clone, Debug, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -80,12 +79,7 @@ pub enum EstimationMode {
     Mle,
     /// Use MAP estimation.
     Map,
-    // This is not yet implemented. We need to add a new `Sampler` trait and
-    // implement it, then handle the different number outputs when predicting,
-    // before this can be enabled.
-    // /// Do full Bayesian inference with the specified number of MCMC samples.
-    //
-    // Mcmc(u32),
+    // For full Bayesian inference with MCMC, use `Prophet::fit_mcmc`.
 }
 
 /// The width of the uncertainty intervals.
