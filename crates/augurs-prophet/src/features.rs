@@ -46,13 +46,40 @@ pub enum FeatureMode {
 pub struct HolidayOccurrence {
     pub(crate) start: TimestampSeconds,
     pub(crate) end: TimestampSeconds,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) days_before: u32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) days_after: u32,
 }
 
 impl HolidayOccurrence {
     /// Create a new holiday occurrence with the given
     /// start and end timestamp.
     pub fn new(start: TimestampSeconds, end: TimestampSeconds) -> Self {
-        Self { start, end }
+        Self {
+            start,
+            end,
+            days_before: 0,
+            days_after: 0,
+        }
+    }
+
+    /// Extend the holiday to the given number of days before and after
+    /// this occurrence.
+    ///
+    /// Each day of the window gets its own feature, so the model can learn
+    /// a different effect for, say, Christmas Eve and Christmas Day. This is
+    /// Prophet's `lower_window` and `upper_window`: `days_before` is
+    /// `-lower_window`.
+    pub fn with_window(mut self, days_before: u32, days_after: u32) -> Self {
+        self.days_before = days_before;
+        self.days_after = days_after;
+        self
+    }
+
+    /// The days of the window, relative to this occurrence.
+    pub(crate) fn offsets(&self) -> std::ops::RangeInclusive<i32> {
+        -(self.days_before as i32)..=self.days_after as i32
     }
 
     /// Create a new holiday encompassing midnight on the day
@@ -96,15 +123,14 @@ impl HolidayOccurrence {
     /// [lmu]: https://docs.rs/chrono/latest/chrono/struct.FixedOffset.html#method.local_minus_utc
     pub fn for_day_in_tz(day: TimestampSeconds, utc_offset_seconds: i32) -> Self {
         let day = floor_day(day, utc_offset_seconds);
-        Self {
-            start: day,
-            end: day + ONE_DAY_IN_SECONDS_INT,
-        }
+        Self::new(day, day + ONE_DAY_IN_SECONDS_INT)
     }
 
-    /// Check if the given timestamp is within this occurrence.
-    pub(crate) fn contains(&self, ds: TimestampSeconds) -> bool {
-        self.start <= ds && ds < self.end
+    /// Check if the given timestamp is within this occurrence, moved by
+    /// `offset` days.
+    pub(crate) fn contains(&self, ds: TimestampSeconds, offset: i32) -> bool {
+        let shift = TimestampSeconds::from(offset) * ONE_DAY_IN_SECONDS_INT;
+        self.start + shift <= ds && ds < self.end + shift
     }
 }
 

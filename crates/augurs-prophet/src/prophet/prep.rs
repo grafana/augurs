@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroU32,
 };
 
@@ -139,6 +139,8 @@ pub(super) enum FeatureName {
     Holiday {
         /// The name of the holiday.
         name: String,
+        /// The day of the holiday's window, relative to the holiday.
+        offset: i32,
     },
     Dummy,
 }
@@ -177,6 +179,27 @@ impl FeaturesFrame {
     fn is_empty(&self) -> bool {
         self.names.is_empty()
     }
+}
+
+/// The column of holiday features for `name`'s day `offset`, keyed by
+/// Prophet's name for it.
+fn holiday_column<'a>(
+    columns: &'a mut BTreeMap<String, (FeatureName, Vec<f64>, PositiveFloat)>,
+    name: &str,
+    offset: i32,
+    len: usize,
+    prior_scale: PositiveFloat,
+) -> &'a mut Vec<f64> {
+    let sign = if offset >= 0 { '+' } else { '-' };
+    let key = format!("{name}_delim_{sign}{}", offset.unsigned_abs());
+    let feature = FeatureName::Holiday {
+        name: name.to_string(),
+        offset,
+    };
+    &mut columns
+        .entry(key)
+        .or_insert_with(|| (feature, vec![0.0; len], prior_scale))
+        .1
 }
 
 /// Final features to be included in the Stan model.
@@ -643,6 +666,10 @@ impl<O> Prophet<O> {
     }
 
     /// Construct a frame of features representing holidays.
+    ///
+    /// Like Prophet, each holiday has a feature for each day of its
+    /// occurrences' windows, which is 1.0 on that day and 0.0 elsewhere, and
+    /// a holiday with no occurrences has one feature that is always 0.0.
     fn make_holiday_features(
         &self,
         ds: &[TimestampSeconds],
@@ -652,45 +679,36 @@ impl<O> Prophet<O> {
         modes: &mut Modes,
     ) -> HashSet<String> {
         let mut holiday_names = HashSet::with_capacity(holidays.len());
-        // Sorted, so the columns come out in the same order whatever the
-        // map's hasher; fitted coefficients are matched to columns by position.
-        for (name, holiday) in holidays.into_iter().sorted_by(|a, b| a.0.cmp(&b.0)) {
-            // Keep track of holiday columns here.
-            // For each day surrounding the holiday (decided by the lower and upper windows),
-            // plus the holiday itself, we want to create a new feature which is 0.0 for all
-            // days except that day, and 1.0 for that day.
-            let mut this_holiday_features: HashMap<FeatureName, Vec<f64>> = HashMap::new();
-
-            for occurrence in holiday.occurrences {
-                let col_name = FeatureName::Holiday { name: name.clone() };
-
-                let col = this_holiday_features
-                    .entry(col_name.clone())
-                    .or_insert_with(|| vec![0.0; ds.len()]);
-
-                // Get the indices of the ds column that are 'on holiday'.
-                // Set the value of the holiday column to 1.0 for those dates.
-                for loc in ds.iter().positions(|&x| occurrence.contains(x)) {
-                    col[loc] = 1.0;
+        // Keyed by Prophet's column name, so the columns come out in Prophet's
+        // order whatever the map's hasher; fitted coefficients are matched to
+        // columns by position.
+        let mut columns = BTreeMap::new();
+        for (name, holiday) in holidays {
+            let prior_scale = holiday
+                .prior_scale
+                .unwrap_or(self.opts.holidays_prior_scale);
+            if holiday.occurrences.is_empty() {
+                holiday_column(&mut columns, &name, 0, ds.len(), prior_scale);
+            }
+            for occurrence in &holiday.occurrences {
+                for offset in occurrence.offsets() {
+                    let col = holiday_column(&mut columns, &name, offset, ds.len(), prior_scale);
+                    for loc in ds.iter().positions(|&x| occurrence.contains(x, offset)) {
+                        col[loc] = 1.0;
+                    }
                 }
             }
-            // Add the holiday column to the features frame, and add a corresponding
-            // prior scale.
-            for (col_name, col) in this_holiday_features.drain() {
-                features.push(col_name, col);
-                prior_scales.push(
-                    holiday
-                        .prior_scale
-                        .unwrap_or(self.opts.holidays_prior_scale),
-                );
-            }
-            holiday_names.insert(name.clone());
             modes.insert(
                 self.opts
                     .holidays_mode
                     .unwrap_or(self.opts.seasonality_mode),
                 ComponentName::Holiday(name.clone()),
             );
+            holiday_names.insert(name);
+        }
+        for (feature, col, prior_scale) in columns.into_values() {
+            features.push(feature, col);
+            prior_scales.push(prior_scale);
         }
         holiday_names
     }
@@ -1278,7 +1296,7 @@ mod test {
         let utc_idx = features_frame
             .names
             .iter()
-            .position(|x| matches!(x, FeatureName::Holiday { name } if name == "UTC holiday"))
+            .position(|x| matches!(x, FeatureName::Holiday { name, .. } if name == "UTC holiday"))
             .unwrap();
         assert_eq!(
             features_frame.data[utc_idx],
@@ -1293,7 +1311,9 @@ mod test {
         let non_utc_idx = features_frame
             .names
             .iter()
-            .position(|x| matches!(x, FeatureName::Holiday { name } if name == "Non-UTC holiday"))
+            .position(
+                |x| matches!(x, FeatureName::Holiday { name, .. } if name == "Non-UTC holiday"),
+            )
             .unwrap();
         assert_eq!(
             features_frame.data[non_utc_idx],
@@ -1306,6 +1326,65 @@ mod test {
                 &[0.0; 21 + 24],
             ),
         );
+    }
+
+    #[test]
+    fn make_holiday_features_windows() {
+        // Daily data from 2024-01-01 to 2024-01-07.
+        let day = |d| {
+            Utc.with_ymd_and_hms(2024, 1, d, 0, 0, 0)
+                .unwrap()
+                .timestamp()
+        };
+        let ds = (1..=7).map(day).collect_vec();
+        let holidays: HashMap<String, Holiday> = [
+            (
+                "a".to_string(),
+                Holiday::new(vec![
+                    HolidayOccurrence::for_day(day(2)).with_window(1, 1),
+                    HolidayOccurrence::for_day(day(6)),
+                ])
+                .with_prior_scale(5.0.try_into().unwrap()),
+            ),
+            ("empty".to_string(), Holiday::new(vec![])),
+        ]
+        .into();
+        let prophet = Prophet::new(ProphetOptions::default(), MockOptimizer::new());
+        let mut features = FeaturesFrame::new();
+        let mut prior_scales = Vec::new();
+        let names = prophet.make_holiday_features(
+            &ds,
+            holidays,
+            &mut features,
+            &mut prior_scales,
+            &mut Modes::default(),
+        );
+        assert_eq!(names, HashSet::from(["a".to_string(), "empty".to_string()]));
+        // Prophet's order: sorted by `{name}_delim_{+|-}{days}`.
+        let holiday = |name: &str, offset| FeatureName::Holiday {
+            name: name.to_string(),
+            offset,
+        };
+        assert_eq!(
+            features.names,
+            vec![
+                holiday("a", 0),
+                holiday("a", 1),
+                holiday("a", -1),
+                holiday("empty", 0)
+            ]
+        );
+        assert_eq!(
+            features.data,
+            vec![
+                vec![0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![0.0; 7],
+            ]
+        );
+        let scales = prior_scales.iter().map(|x| **x).collect_vec();
+        assert_eq!(scales, vec![5.0, 5.0, 5.0, 10.0]);
     }
 
     #[test]
@@ -1397,6 +1476,7 @@ mod test {
                 },
                 FeatureName::Holiday {
                     name: "bens-bday".to_string(),
+                    offset: 0,
                 },
                 FeatureName::Regressor("binary_feature".to_string()),
                 FeatureName::Regressor("numeric_feature".to_string()),

@@ -82,6 +82,30 @@ describe('Prophet', () => {
       ]);
       new Prophet({ optimizer, holidays });
     });
+
+    it('gives each day of a window its own effect', () => {
+      const day = 86400;
+      const start = new Date('2024-01-01').getTime() / 1000;
+      const ds = Array.from({ length: 120 }, (_, i) => start + i * day);
+      const launch = start + 60 * day;
+      // The day before the launch is 1 higher, the launch 2 and the day after 3.
+      const y = ds.map((d) => (d - launch) / day).map((t) => (Math.abs(t) <= 1 ? t + 2 : 0));
+      const holidays = new Map([
+        ["launch", { occurrences: [{ start: launch, end: launch + day, lowerWindow: -1, upperWindow: 1 }] }],
+      ]);
+      const prophet = new Prophet({ holidays, uncertaintySamples: 0 });
+      prophet.fit({ ds, y });
+      const effect = prophet.predict().holidays.get("launch")!.point;
+      [1, 2, 3].forEach((expected, i) => expect(effect[59 + i]).toBeCloseTo(expected, 1));
+      expect(effect[0]).toBe(0);
+    });
+
+    it('rejects invalid windows', () => {
+      const holidays = new Map([
+        ["launch", { occurrences: [{ start: 0, end: 86400, lowerWindow: 1 }] }],
+      ]);
+      expect(() => new Prophet({ holidays })).toThrow(/lowerWindow must be <= 0/);
+    });
   });
 
   describe('seasonality', () => {
