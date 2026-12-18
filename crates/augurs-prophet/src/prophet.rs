@@ -622,7 +622,9 @@ mod test_seasonal {
         // exactly, so order `k` is accurate to about `k` ulps. Otherwise it
         // inherits `k` times the rounding error of the unreduced angle,
         // as computing it directly would.
-        let cases: [(f64, fn(i64, i64) -> f64, f64); 2] = [
+        /// The exact angle of order `k` at a date.
+        type Angle = fn(i64, TimestampSeconds) -> f64;
+        let cases: [(f64, Angle, f64); 2] = [
             (
                 1.0,
                 |k, ds| TAU * (k * ds).rem_euclid(86400) as f64 / 86400.0,
