@@ -1,5 +1,5 @@
 import abc
-from typing import Literal, Optional, Sequence
+from typing import Any, Literal, Mapping, Optional, Sequence
 
 import numpy as np
 import numpy.typing as npt
@@ -71,6 +71,29 @@ def seasonalities(
     max_period: Optional[int] = None,
     threshold: Optional[float] = None,
 ) -> npt.NDArray[np.uint64]: ...
+
+def optimize_prophet(
+    init: Mapping[str, Any],
+    data: Mapping[str, Any],
+    *,
+    algorithm: str = "LBFGS",
+    iter: int = 2000,
+    init_alpha: float = 0.001,
+    tol_obj: float = 1e-12,
+    tol_rel_obj: float = 1e4,
+    tol_grad: float = 1e-8,
+    tol_rel_grad: float = 1e7,
+    tol_param: float = 1e-8,
+    history_size: int = 5,
+    jacobian: bool = False,
+) -> dict[str, Any]:
+    """
+    Find the maximum likelihood estimate of the Prophet model's parameters.
+
+    Takes the same arguments as the `fit` method of a Python Prophet Stan
+    backend (`prophet.models.IStanBackend`). Returns the optimized `k`, `m`
+    and `sigma_obs` as floats, and `delta`, `beta` and `trend` as arrays.
+    """
 
 DistanceFn = Literal["euclidean"] | Literal["manhattan"]
 
