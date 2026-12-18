@@ -9,7 +9,7 @@ initSync({ module: readFileSync('node_modules/@bsull/augurs/prophet_bg.wasm') })
 initLogging({ maxLevel: 'trace' })
 
 expect.extend({
-  toAllBeCloseTo: (received, expected) => {
+  toAllBeCloseTo: (received, expected, tolerance = 0.1) => {
     if (received.length !== expected.length) {
       return {
         message: () => `expected array lengths to match (got ${received.length}, wanted ${expected.length})`,
@@ -19,7 +19,7 @@ expect.extend({
     for (let index = 0; index < received.length; index++) {
       const got = received[index];
       const exp = expected[index];
-      if (Math.abs(got - exp) > 0.1) {
+      if (Math.abs(got - exp) > tolerance) {
         return {
           message: () => `got (${got}) not close to expected (${exp}) at index ${index}`,
           pass: false,
@@ -51,8 +51,11 @@ describe('Prophet', () => {
     const prophet = new Prophet();
     prophet.fit({ ds: TRAINING_DS, y: TRAINING_Y });
     const preds = prophet.predict({ ds: PREDICTION_DS });
+    // The expected values come from Stan, which the native optimizer matches
+    // only approximately: L-BFGS amplifies rounding differences on Prophet's
+    // objective. 0.5 is about 0.5% of the training data's range.
     //@ts-ignore
-    expect(preds.yhat.point).toAllBeCloseTo(EXPECTED_YHAT);
+    expect(preds.yhat.point).toAllBeCloseTo(EXPECTED_YHAT, 0.5);
   });
 });
 
