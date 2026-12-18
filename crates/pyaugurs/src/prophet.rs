@@ -11,14 +11,15 @@ use pyo3::{
     prelude::*,
     types::{PyBool, PyDict, PyType},
 };
+use serde::{Deserialize, Serialize};
 
 use std::{collections::HashMap, ffi::CStr, num::NonZeroU32};
 
 use augurs_prophet::{
     optimizer::{Data, InitialParams, OptimizeOpts, OptimizedParams},
-    Algorithm, Error, FeatureMode, FeaturePrediction, GrowthType, NativeOptimizer,
-    OptProphetOptions, Optimizer, PositiveFloat, PredictionData, Regressor, Scaling, Seasonality,
-    SeasonalityOption, Standardize, TrainingData, TrendIndicator,
+    Algorithm, Error, FeatureMode, FeaturePrediction, GrowthType, Holiday, HolidayOccurrence,
+    NativeOptimizer, OptProphetOptions, Optimizer, PositiveFloat, PredictionData, Regressor,
+    Scaling, Seasonality, SeasonalityOption, Standardize, TrainingData, TrendIndicator,
 };
 
 /// Find the maximum likelihood estimate of the Prophet model's parameters.
@@ -450,8 +451,11 @@ pub fn register_prophet_backend(py: Python<'_>) -> PyResult<()> {
 /// A Prophet forecasting model, fitted with augurs' native optimizer instead of Stan.
 ///
 /// The keyword arguments are those of `prophet.Prophet`, apart from
-/// `holidays`, `mcmc_samples` and `stan_backend`, which aren't supported.
+/// `mcmc_samples` and `stan_backend`, which aren't supported.
 /// An argument that is left out or `None` takes Prophet's default.
+/// `holidays` is a table like Prophet's: `holiday` and `ds` columns, and
+/// optionally `lower_window` and `upper_window` (both or neither) and
+/// `prior_scale`.
 ///
 /// Like `prophet.Prophet`, the model is fitted to and predicts from a table
 /// of columns, such as a pandas DataFrame or a dict of arrays: `ds` holds the
@@ -466,6 +470,29 @@ pub struct Prophet {
     /// Whether `fit` has been called, even if it failed: fitting adds the
     /// automatic seasonalities to the model, so it can only be done once.
     fit_called: bool,
+    /// The country given to `add_country_holidays`, with the `holidays`
+    /// rows given to the constructor, which are combined with the country's
+    /// holidays for the years being fitted or predicted.
+    country_holidays: Option<CountryHolidays>,
+    /// The `holidays` rows given to the constructor.
+    holiday_rows: Vec<HolidayRow>,
+}
+
+/// The country given to `add_country_holidays`, as stored by `to_json`.
+#[derive(Debug, Serialize, Deserialize)]
+struct CountryHolidays {
+    country: String,
+    holidays: Vec<HolidayRow>,
+}
+
+/// A row of a Prophet `holidays` table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HolidayRow {
+    holiday: String,
+    ds: i64,
+    lower_window: i32,
+    upper_window: i32,
+    prior_scale: Option<f64>,
 }
 
 #[pymethods]
@@ -474,6 +501,7 @@ impl Prophet {
     #[pyo3(signature = (**opts))]
     fn new(opts: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
         let mut o = OptProphetOptions::default();
+        let mut holiday_rows = Vec::new();
         for (key, value) in opts.into_iter().flatten() {
             let key: String = key.extract()?;
             if value.is_none() {
@@ -516,6 +544,7 @@ impl Prophet {
                         Some(value.extract::<f64>()?.try_into().map_err(prophet_error)?)
                 }
                 "uncertainty_samples" => o.uncertainty_samples = Some(value.extract()?),
+                "holidays" => holiday_rows = holiday_rows_from(&value)?,
                 "scaling" => {
                     o.scaling = Some(match value.extract::<String>()?.as_str() {
                         "absmax" => Scaling::AbsMax,
@@ -530,10 +559,47 @@ impl Prophet {
                 }
             }
         }
+        let mut opts: augurs_prophet::ProphetOptions = o.into();
+        opts.holidays = holidays(&holiday_rows, *opts.holidays_prior_scale)?;
         Ok(Self {
-            inner: augurs_prophet::Prophet::new(o.into(), NativeOptimizer::new()),
+            inner: augurs_prophet::Prophet::new(opts, NativeOptimizer::new()),
             fit_called: false,
+            country_holidays: None,
+            holiday_rows,
         })
+    }
+
+    /// Add the holidays of a country, from the `holidays` package, which
+    /// must be installed. Like Prophet, the model uses the country's
+    /// holidays in the years of the data it fits or predicts.
+    ///
+    /// :param country_name: the country's code, such as `'US'`.
+    /// :return: the model.
+    /// :raises AttributeError: if the `holidays` package doesn't know the country.
+    /// :raises RuntimeError: if the model has been fitted.
+    fn add_country_holidays<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        country_name: String,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        if slf.fit_called || slf.inner.is_fitted() {
+            return Err(PyRuntimeError::new_err(
+                "Country holidays must be added prior to model fitting.",
+            ));
+        }
+        // Check the country exists.
+        country_holiday_rows(slf.py(), &country_name, &[])?;
+        let holidays = slf.holiday_rows.clone();
+        slf.country_holidays = Some(CountryHolidays {
+            country: country_name,
+            holidays,
+        });
+        Ok(slf)
+    }
+
+    /// The country given to `add_country_holidays`, if any.
+    #[getter]
+    fn country_holidays(&self) -> Option<&str> {
+        self.country_holidays.as_ref().map(|c| c.country.as_str())
     }
 
     /// Add a seasonal component with the given period and number of Fourier terms.
@@ -641,8 +707,16 @@ impl Prophet {
             ));
         }
         let opts = optimize_opts("fit", opts)?;
-        let mut data = TrainingData::new(timestamps(&df.get_item("ds")?)?, column(df, "y")?)
-            .map_err(prophet_error)?;
+        let ds = timestamps(&df.get_item("ds")?)?;
+        let y = column(df, "y")?;
+        // Like Prophet, use the holidays of the years with data.
+        let years_with_data = ds
+            .iter()
+            .zip(&y)
+            .filter_map(|(&ds, y)| (!y.is_nan()).then_some(ds))
+            .collect::<Vec<_>>();
+        slf.set_holidays(&years_with_data)?;
+        let mut data = TrainingData::new(ds, y).map_err(prophet_error)?;
         if let Some(cap) = optional_column(df, "cap")? {
             data = data.with_cap(cap).map_err(prophet_error)?;
         }
@@ -666,52 +740,91 @@ impl Prophet {
     /// :param df: the dates to predict for, in a `ds` column, with `cap`,
     ///            `floor`, regressor and condition columns as in training.
     ///            Defaults to the training data.
-    /// :return: a dict of numpy arrays: `ds` as `datetime64[s]`, `yhat` and
-    ///          `trend`, and `yhat_lower`, `yhat_upper`, `trend_lower` and
-    ///          `trend_upper` unless `uncertainty_samples` is 0.
+    /// :return: a dict of numpy arrays: `ds` as `datetime64[s]`; `yhat` and
+    ///          `trend`, with `yhat_lower`, `yhat_upper`, `trend_lower` and
+    ///          `trend_upper` unless `uncertainty_samples` is 0; and, as in
+    ///          Prophet, `additive_terms`, `multiplicative_terms`, each
+    ///          seasonality, holiday and regressor, and `holidays` for all the
+    ///          holidays, each with `_lower` and `_upper` bounds unless
+    ///          `uncertainty_samples` is 0.
     /// :raises RuntimeError: if the model hasn't been fitted, or `df` is
     ///                       left out and the model was loaded without its history.
     #[pyo3(signature = (df=None))]
     fn predict<'py>(
-        &self,
-        py: Python<'py>,
+        slf: &Bound<'py, Self>,
         df: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let data = match df {
-            None => None,
-            Some(df) => {
-                let mut data = PredictionData::new(timestamps(&df.get_item("ds")?)?);
-                if let Some(cap) = optional_column(df, "cap")? {
-                    data = data.with_cap(cap).map_err(prophet_error)?;
+        let py = slf.py();
+        let data = df.map(|df| slf.borrow().prediction_data(df)).transpose()?;
+        let predictions = match &data {
+            // The model has the country's holidays for the training years;
+            // use those for the years being predicted, then put them back.
+            Some(data) if slf.borrow().country_holidays.is_some() => {
+                let ds = data.ds.clone();
+                let mut this = slf.borrow_mut();
+                let training_holidays = this.set_holidays(&ds)?;
+                let inner = &this.inner;
+                let predictions = py.detach(|| inner.predict(data.clone()));
+                if let Some(holidays) = training_holidays {
+                    this.inner.opts_mut().holidays = holidays;
                 }
-                if let Some(floor) = optional_column(df, "floor")? {
-                    data = data.with_floor(floor).map_err(prophet_error)?;
-                }
-                let (regressors, conditions) = self.extra_columns(df)?;
-                Some(
-                    data.with_regressors(regressors)
-                        .and_then(|d| d.with_seasonality_conditions(conditions))
-                        .map_err(prophet_error)?,
-                )
+                predictions
             }
-        };
-        let predictions = py
-            .detach(|| self.inner.predict(data))
-            .map_err(prophet_error)?;
+            _ => {
+                let this = slf.borrow();
+                let inner = &this.inner;
+                py.detach(|| inner.predict(data))
+            }
+        }
+        .map_err(prophet_error)?;
 
         let out = PyDict::new(py);
         let ds = predictions.ds.to_pyarray(py);
         out.set_item("ds", ds.call_method1("astype", ("datetime64[s]",))?)?;
-        let set = |name: &str, p: FeaturePrediction| -> PyResult<()> {
+        // Like Prophet, give the components bounds when there are
+        // uncertainty samples; they're the point estimates, as the
+        // components' coefficients are point estimates.
+        let bounds = slf.borrow().inner.opts().uncertainty_samples > 0;
+        let set = |name: &str, p: FeaturePrediction, component: bool| -> PyResult<()> {
+            let (lower, upper) = match (p.lower, p.upper) {
+                (Some(lower), Some(upper)) => (Some(lower), Some(upper)),
+                _ if component && bounds => (Some(p.point.clone()), Some(p.point.clone())),
+                _ => (None, None),
+            };
             out.set_item(name, p.point.to_pyarray(py))?;
-            if let (Some(lower), Some(upper)) = (p.lower, p.upper) {
+            if let (Some(lower), Some(upper)) = (lower, upper) {
                 out.set_item(format!("{name}_lower"), lower.to_pyarray(py))?;
                 out.set_item(format!("{name}_upper"), upper.to_pyarray(py))?;
             }
             Ok(())
         };
-        set("yhat", predictions.yhat)?;
-        set("trend", predictions.trend)?;
+        set("yhat", predictions.yhat, false)?;
+        set("trend", predictions.trend, false)?;
+        set("additive_terms", predictions.additive, true)?;
+        set("multiplicative_terms", predictions.multiplicative, true)?;
+        if !predictions.holidays.is_empty() {
+            let mut total = vec![0.0; predictions.ds.len()];
+            for holiday in predictions.holidays.values() {
+                total
+                    .iter_mut()
+                    .zip(&holiday.point)
+                    .for_each(|(t, x)| *t += x);
+            }
+            let total = FeaturePrediction {
+                point: total,
+                lower: None,
+                upper: None,
+            };
+            set("holidays", total, true)?;
+        }
+        for (name, p) in predictions
+            .seasonalities
+            .into_iter()
+            .chain(predictions.holidays)
+            .chain(predictions.regressors)
+        {
+            set(&name, p, true)?;
+        }
         Ok(out)
     }
 
@@ -736,6 +849,11 @@ impl Prophet {
                 *trend = serde_json::Value::Array(vec![]);
             }
         }
+        if let (Some(country), Some(fields)) = (&self.country_holidays, value.as_object_mut()) {
+            let country =
+                serde_json::to_value(country).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            fields.insert("country_holidays".to_string(), country);
+        }
         Ok(value.to_string())
     }
 
@@ -745,12 +863,26 @@ impl Prophet {
     /// :return: the model.
     #[staticmethod]
     fn from_json(json: &str) -> PyResult<Self> {
-        serde_json::from_str(json)
-            .map(|inner| Self {
-                inner,
-                fit_called: false,
-            })
-            .map_err(|e| PyValueError::new_err(format!("invalid Prophet model JSON: {e}")))
+        let invalid = |e: serde_json::Error| {
+            PyValueError::new_err(format!("invalid Prophet model JSON: {e}"))
+        };
+        let mut value: serde_json::Value = serde_json::from_str(json).map_err(invalid)?;
+        let country_holidays: Option<CountryHolidays> = value
+            .as_object_mut()
+            .and_then(|fields| fields.remove("country_holidays"))
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(invalid)?;
+        let holiday_rows = country_holidays
+            .as_ref()
+            .map(|c| c.holidays.clone())
+            .unwrap_or_default();
+        Ok(Self {
+            inner: serde_json::from_value(value).map_err(invalid)?,
+            fit_called: false,
+            country_holidays,
+            holiday_rows,
+        })
     }
 }
 
@@ -758,6 +890,40 @@ impl Prophet {
 type ExtraColumns = (HashMap<String, Vec<f64>>, HashMap<String, Vec<bool>>);
 
 impl Prophet {
+    /// With country holidays, set the model's holidays to those given to the
+    /// constructor plus the country's holidays in the years of `ds`.
+    ///
+    /// Returns the holidays the model had.
+    fn set_holidays(&mut self, ds: &[i64]) -> PyResult<Option<HashMap<String, Holiday>>> {
+        let Some(country) = &self.country_holidays else {
+            return Ok(None);
+        };
+        let mut rows = country.holidays.clone();
+        rows.extend(Python::attach(|py| {
+            country_holiday_rows(py, &country.country, ds)
+        })?);
+        let holidays = holidays(&rows, *self.inner.opts().holidays_prior_scale)?;
+        Ok(Some(std::mem::replace(
+            &mut self.inner.opts_mut().holidays,
+            holidays,
+        )))
+    }
+
+    /// The data to predict from `df`.
+    fn prediction_data(&self, df: &Bound<'_, PyAny>) -> PyResult<PredictionData> {
+        let mut data = PredictionData::new(timestamps(&df.get_item("ds")?)?);
+        if let Some(cap) = optional_column(df, "cap")? {
+            data = data.with_cap(cap).map_err(prophet_error)?;
+        }
+        if let Some(floor) = optional_column(df, "floor")? {
+            data = data.with_floor(floor).map_err(prophet_error)?;
+        }
+        let (regressors, conditions) = self.extra_columns(df)?;
+        data.with_regressors(regressors)
+            .and_then(|d| d.with_seasonality_conditions(conditions))
+            .map_err(prophet_error)
+    }
+
     /// The regressor and condition columns the model needs from `df`.
     fn extra_columns(&self, df: &Bound<'_, PyAny>) -> PyResult<ExtraColumns> {
         let regressors = self
@@ -775,6 +941,158 @@ impl Prophet {
             .collect::<PyResult<_>>()?;
         Ok((regressors, conditions))
     }
+}
+
+/// The rows of a Prophet `holidays` table, validated as Prophet does.
+fn holiday_rows_from(df: &Bound<'_, PyAny>) -> PyResult<Vec<HolidayRow>> {
+    if !(df.contains("ds")? && df.contains("holiday")?) {
+        return Err(PyValueError::new_err(
+            "holidays must be a DataFrame with \"ds\" and \"holiday\" columns.",
+        ));
+    }
+    let ds = timestamps(&df.get_item("ds")?)?;
+    let names = df
+        .get_item("holiday")?
+        .try_iter()?
+        .map(|name| {
+            name?
+                .extract::<String>()
+                .map_err(|_| PyValueError::new_err("Found a NaN in holidays dataframe."))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let n = names.len();
+    let windows = match (
+        optional_column(df, "lower_window")?,
+        optional_column(df, "upper_window")?,
+    ) {
+        (None, None) => vec![(0.0, 0.0); n],
+        (Some(lower), Some(upper)) => {
+            if lower.iter().any(|&x| x > 0.0) {
+                return Err(PyValueError::new_err("Holiday lower_window should be <= 0"));
+            }
+            if upper.iter().any(|&x| x < 0.0) {
+                return Err(PyValueError::new_err("Holiday upper_window should be >= 0"));
+            }
+            lower.into_iter().zip(upper).collect()
+        }
+        _ => {
+            return Err(PyValueError::new_err(
+                "Holidays must have both lower_window and upper_window, or neither",
+            ))
+        }
+    };
+    let prior_scales = match optional_column(df, "prior_scale")? {
+        Some(scales) => scales.into_iter().map(Some).collect(),
+        None => vec![None; n],
+    };
+    if [ds.len(), windows.len(), prior_scales.len()]
+        .iter()
+        .any(|&len| len != n)
+    {
+        return Err(PyValueError::new_err(
+            "holidays columns must all have the same length",
+        ));
+    }
+    Ok(names
+        .into_iter()
+        .zip(ds)
+        .zip(windows.into_iter().zip(prior_scales))
+        .map(|((holiday, ds), ((lower, upper), prior_scale))| {
+            // Like Prophet, a missing window is no window.
+            let (lower_window, upper_window) = if lower.is_nan() || upper.is_nan() {
+                (0, 0)
+            } else {
+                (lower as i32, upper as i32)
+            };
+            HolidayRow {
+                holiday,
+                ds,
+                lower_window,
+                upper_window,
+                prior_scale: prior_scale.filter(|x| !x.is_nan()),
+            }
+        })
+        .collect())
+}
+
+/// Group the rows of a `holidays` table into holidays, as Prophet does.
+fn holidays(rows: &[HolidayRow], default_prior_scale: f64) -> PyResult<HashMap<String, Holiday>> {
+    let mut holidays: HashMap<&str, (Vec<HolidayOccurrence>, f64)> = HashMap::new();
+    for row in rows {
+        let prior_scale = row.prior_scale.unwrap_or(default_prior_scale);
+        let (occurrences, scale) = holidays
+            .entry(&row.holiday)
+            .or_insert_with(|| (Vec::new(), prior_scale));
+        if *scale != prior_scale {
+            return Err(PyValueError::new_err(format!(
+                "Holiday {:?} does not have consistent prior scale specification.",
+                row.holiday
+            )));
+        }
+        occurrences.push(HolidayOccurrence::for_day(row.ds).with_window(
+            row.lower_window.unsigned_abs(),
+            row.upper_window.unsigned_abs(),
+        ));
+    }
+    holidays
+        .into_iter()
+        .map(|(name, (occurrences, prior_scale))| {
+            let prior_scale = prior_scale
+                .try_into()
+                .map_err(|_| PyValueError::new_err("Prior scale must be > 0"))?;
+            Ok((
+                name.to_string(),
+                Holiday::new(occurrences).with_prior_scale(prior_scale),
+            ))
+        })
+        .collect()
+}
+
+/// Python code that lists a country's holidays, as Prophet's `make_holidays_df` does.
+const COUNTRY_HOLIDAYS: &CStr = cr#"
+import numpy as np
+
+
+def country_holidays(country, ds):
+    import holidays
+
+    # As in Prophet, for compatibility with "TU" for Turkey.
+    country = {"TU": "TR"}.get(country, country)
+    if not hasattr(holidays, country):
+        raise AttributeError(f"Holidays in {country} are not currently supported!")
+    days = np.asarray(ds, dtype="datetime64[s]").astype("datetime64[Y]")
+    years = (np.unique(days).astype("int64") + 1970).tolist()
+    country_holidays = getattr(holidays, country)(
+        expand=False, language="en_US", years=years
+    )
+    return [
+        (name, int(np.datetime64(day, "s").astype("int64")))
+        for day in country_holidays
+        for name in country_holidays.get_list(day)
+    ]
+"#;
+
+/// A country's holidays in the years of `ds`, from the `holidays` package.
+fn country_holiday_rows(py: Python<'_>, country: &str, ds: &[i64]) -> PyResult<Vec<HolidayRow>> {
+    let rows: Vec<(String, i64)> = PyModule::from_code(
+        py,
+        COUNTRY_HOLIDAYS,
+        c"augurs/country_holidays.py",
+        c"augurs._country_holidays",
+    )?
+    .getattr("country_holidays")?
+    .call1((country, ds.to_vec()))?
+    .extract()?;
+    Ok(rows
+        .into_iter()
+        .map(|(holiday, ds)| HolidayRow {
+            holiday,
+            ds,
+            lower_window: 0,
+            upper_window: 0,
+            prior_scale: None,
+        })
+        .collect())
 }
 
 fn column(df: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {

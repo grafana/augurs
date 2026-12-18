@@ -123,7 +123,8 @@ class TestProphet:
         df = daily_df()
         model = Prophet(uncertainty_samples=200).fit(df)
         pred = model.predict({"ds": df["ds"]})
-        assert set(pred) == {"ds", "yhat", "yhat_lower", "yhat_upper", "trend", "trend_lower", "trend_upper"}
+        bounded = ["yhat", "trend", "additive_terms", "multiplicative_terms", "weekly"]
+        assert set(pred) == {"ds"} | {f"{c}{b}" for c in bounded for b in ["", "_lower", "_upper"]}
         assert pred["ds"].dtype == np.dtype("datetime64[s]")
         np.testing.assert_array_equal(pred["ds"], df["ds"])
         assert np.abs(pred["yhat"] - df["y"]).mean() < 0.15
@@ -144,7 +145,7 @@ class TestProphet:
 
     def test_no_uncertainty(self):
         pred = Prophet(uncertainty_samples=0).fit(daily_df()).predict()
-        assert set(pred) == {"ds", "yhat", "trend"}
+        assert set(pred) == {"ds", "yhat", "trend", "additive_terms", "multiplicative_terms", "weekly"}
 
     def test_regressors_and_conditions(self):
         df = daily_df()
