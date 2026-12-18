@@ -95,6 +95,59 @@ def optimize_prophet(
     and `sigma_obs` as floats, and `delta`, `beta` and `trend` as arrays.
     """
 
+class ProphetBackend:
+    """
+    A Stan backend for the `prophet` package that fits models with augurs'
+    native optimizer instead of Stan.
+
+    Assign it to a model before fitting (`m.stan_backend = ProphetBackend()`).
+    It fits like Prophet's CmdStanPy backend: Newton for fewer than 100
+    points, otherwise L-BFGS, with `iter=10000`, falling back to Newton if
+    L-BFGS fails and `newton_fallback` is set. Creating one calls
+    `register_prophet_backend`. MCMC sampling isn't supported yet.
+    """
+
+    newton_fallback: bool
+    stan_fit: None
+
+    def __init__(self, newton_fallback: bool = True) -> None: ...
+    @staticmethod
+    def get_type() -> str:
+        """The name the `prophet` package knows this backend by: `"AUGURS"`."""
+
+    def load_model(self) -> None: ...
+    def set_options(self, **options: Any) -> None:
+        """Set `newton_fallback`. Raises `ValueError` for any other option."""
+
+    def cleanup(self) -> None: ...
+    def fit(
+        self, stan_init: Mapping[str, Any], stan_data: Mapping[str, Any], **kwargs: Any
+    ) -> dict[str, npt.NDArray[np.float64]]:
+        """
+        Fit the model's parameters. Takes the keyword arguments of
+        `optimize_prophet`, plus `init` (custom initial values, used where
+        they're valid) and `inits` (initial values used as given). Returns
+        `k`, `m`, `sigma_obs`, `delta`, `beta` and `trend` as arrays with one row.
+        """
+
+    def sampling(
+        self,
+        stan_init: Mapping[str, Any],
+        stan_data: Mapping[str, Any],
+        samples: int,
+        **kwargs: Any,
+    ) -> dict[str, npt.NDArray[np.float64]]:
+        """Raises `NotImplementedError`: MCMC sampling isn't supported yet."""
+
+def register_prophet_backend() -> None:
+    """
+    Let the `prophet` package find `ProphetBackend` by its name, `"AUGURS"`.
+
+    Afterwards `Prophet(stan_backend="AUGURS")` works, and so do
+    `cross_validation` and regressor models, which recreate the model by
+    backend name. Raises `ImportError` if `prophet` isn't installed.
+    """
+
 class Prophet:
     """
     A Prophet forecasting model, fitted with augurs' native optimizer instead of Stan.

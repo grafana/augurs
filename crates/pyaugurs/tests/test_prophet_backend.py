@@ -1,0 +1,123 @@
+"""Tests for using augurs as a Stan backend for the `prophet` package."""
+
+import logging
+import pickle
+
+import numpy as np
+import pytest
+
+prophet = pytest.importorskip("prophet")
+pd = pytest.importorskip("pandas")
+
+from prophet.diagnostics import cross_validation  # noqa: E402
+
+from augurs import ProphetBackend, register_prophet_backend  # noqa: E402
+from test_prophet import stan_inputs  # noqa: E402
+
+
+def daily_df(n=300):
+    rng = np.random.default_rng(0)
+    t = np.arange(n)
+    y = 10 + 0.01 * t + 2 * np.sin(2 * np.pi * t / 7) + rng.normal(scale=0.1, size=n)
+    return pd.DataFrame({"ds": pd.date_range("2024-01-01", periods=n, freq="D"), "y": y})
+
+
+def augurs_prophet(**kwargs):
+    m = prophet.Prophet(**kwargs)
+    m.stan_backend = ProphetBackend()
+    return m
+
+
+def test_matches_cmdstanpy():
+    df = daily_df()
+    future = pd.DataFrame({"ds": pd.date_range(df["ds"].iloc[-1], periods=60, freq="D")})
+    stan = prophet.Prophet(uncertainty_samples=0).fit(df).predict(future)
+    native = augurs_prophet(uncertainty_samples=0).fit(df).predict(future)
+    np.testing.assert_allclose(native["yhat"], stan["yhat"], atol=0.01)
+
+
+def test_fit_returns_rows():
+    init, data, _ = stan_inputs()
+    params = ProphetBackend().fit(init, data)
+    assert {k: v.shape for k, v in params.items()} == {
+        "k": (1, 1),
+        "m": (1, 1),
+        "sigma_obs": (1, 1),
+        "delta": (1, 3),
+        "beta": (1, 2),
+        "trend": (1, 200),
+    }
+
+
+def test_by_name():
+    register_prophet_backend()
+    m = prophet.Prophet(stan_backend="AUGURS")
+    assert isinstance(m.stan_backend, ProphetBackend)
+    # Prophet's own backends still work.
+    assert type(prophet.Prophet(stan_backend="CMDSTANPY").stan_backend).__name__ == "CmdStanPyBackend"
+
+
+def test_cross_validation():
+    # cross_validation refits copies of the model, which find the backend by name.
+    m = augurs_prophet(uncertainty_samples=0).fit(daily_df())
+    cv = cross_validation(m, horizon="14 days", period="60 days", initial="200 days")
+    assert len(cv) > 0
+    assert np.abs(cv["yhat"] - cv["y"]).mean() < 0.5
+
+
+def test_newton_fallback(caplog):
+    init, data, signal = stan_inputs(noise=0.01)
+    with caplog.at_level(logging.WARNING, logger="augurs"):
+        params = ProphetBackend().fit(init, data)
+    assert "Falling back to Newton" in caplog.text
+    fitted = params["trend"][0] + data["X"] @ params["beta"][0]
+    assert np.max(np.abs(fitted - signal)) < 0.01
+
+    backend = ProphetBackend()
+    backend.set_options(newton_fallback=False)
+    assert not backend.newton_fallback
+    with pytest.raises(RuntimeError, match="line search failed"):
+        backend.fit(init, data)
+
+
+def test_short_series_uses_newton():
+    # Like Prophet's backends, use Newton below 100 points and L-BFGS above.
+    for n, algorithm in [(50, "Newton"), (200, "LBFGS")]:
+        init, data, _ = stan_inputs(n=n)
+        backend = ProphetBackend()
+        np.testing.assert_array_equal(
+            backend.fit(init, data)["trend"],
+            backend.fit(init, data, algorithm=algorithm)["trend"],
+        )
+
+
+def test_custom_inits():
+    init, data, _ = stan_inputs()
+    backend = ProphetBackend()
+    expected = backend.fit(init, data)
+    # Invalid custom values are replaced by the defaults.
+    custom = {"k": "nope", "delta": np.zeros(7)}
+    np.testing.assert_allclose(backend.fit(init, data, init=custom)["trend"], expected["trend"])
+    # `inits` is used as given.
+    bad = dict(init, delta=np.zeros(7))
+    with pytest.raises(RuntimeError):
+        backend.fit(init, data, inits=bad)
+
+
+def test_unknown_option():
+    with pytest.raises(ValueError, match="Unknown option seed"):
+        ProphetBackend().set_options(seed=1)
+
+
+def test_mcmc_unsupported():
+    m = augurs_prophet(mcmc_samples=10)
+    with pytest.raises(NotImplementedError, match="mcmc_samples"):
+        m.fit(daily_df())
+
+
+def test_pickle():
+    backend = pickle.loads(pickle.dumps(ProphetBackend(newton_fallback=False)))
+    assert not backend.newton_fallback
+    m = pickle.loads(pickle.dumps(augurs_prophet(uncertainty_samples=0).fit(daily_df())))
+    assert isinstance(m.stan_backend, ProphetBackend)
+    assert len(m.predict(m.history[["ds"]])) == 300

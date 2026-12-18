@@ -75,49 +75,31 @@ dist_matrix = dtw.distance_matrix([a, b])
 
 ### Fitting Python Prophet models without Stan
 
-`optimize_prophet` finds the same point estimates as the Stan optimizer used by
-the [`prophet`](https://pypi.org/project/prophet/) package, much faster. It takes
-the same arguments as a Prophet Stan backend's `fit` method, so you can use it
-as one (sampling isn't supported, so `mcmc_samples` must be 0):
+`augurs.ProphetBackend` is a Stan backend for the
+[`prophet`](https://pypi.org/project/prophet/) package that finds the same point
+estimates as its Stan optimizer, much faster. Assign it to a model before
+fitting (sampling isn't supported yet, so `mcmc_samples` must be 0):
 
 ```python
-import numpy as np
 from prophet import Prophet
-from prophet.models import IStanBackend
 
 import augurs as aug
 
-
-class AugursBackend(IStanBackend):
-    @staticmethod
-    def get_type():
-        return "AUGURS"
-
-    def load_model(self):
-        return None
-
-    def fit(self, stan_init, stan_data, **kwargs):
-        # Like Prophet's CmdStanPy backend: Newton for short series, otherwise
-        # L-BFGS, falling back to Newton if L-BFGS fails.
-        kwargs.setdefault("algorithm", "Newton" if stan_data["T"] < 100 else "LBFGS")
-        kwargs.setdefault("iter", 10_000)
-        try:
-            params = aug.optimize_prophet(stan_init, stan_data, **kwargs)
-        except RuntimeError:
-            if not self.newton_fallback or kwargs["algorithm"] == "Newton":
-                raise
-            kwargs["algorithm"] = "Newton"
-            params = aug.optimize_prophet(stan_init, stan_data, **kwargs)
-        return {name: np.reshape(value, (1, -1)) for name, value in params.items()}
-
-    def sampling(self, stan_init, stan_data, samples, **kwargs):
-        raise NotImplementedError("augurs does not support MCMC sampling")
-
-
 m = Prophet()
-m.stan_backend = AugursBackend()
+m.stan_backend = aug.ProphetBackend()
 m.fit(df)
 ```
+
+Or register it and choose it by name:
+
+```python
+aug.register_prophet_backend()
+m = Prophet(stan_backend="AUGURS")
+```
+
+Either way, `prophet.diagnostics.cross_validation` uses it too.
+`aug.optimize_prophet` is the optimizer on its own, taking a Stan backend's
+`stan_init` and `stan_data`.
 
 ### Prophet
 
