@@ -27,6 +27,15 @@ describe('Prophet', () => {
     expect(prophet).toBeInstanceOf(Prophet);
   });
 
+  it('uses the native optimizer by default', () => {
+    const native = new Prophet();
+    native.fit({ ds, y });
+    const wasmstan = new Prophet({ optimizer });
+    wasmstan.fit({ ds, y });
+    const expected = wasmstan.predict().yhat.point;
+    native.predict().yhat.point.forEach((p, i) => expect(p).toBeCloseTo(expected[i], 1));
+  });
+
   it('can be fit with arrays', () => {
     const prophet = new Prophet({ optimizer });
     prophet.fit({ ds, y });

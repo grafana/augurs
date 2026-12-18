@@ -8,6 +8,28 @@ import { describe, expect, it } from 'vitest';
 initSync({ module: readFileSync('node_modules/@bsull/augurs/prophet_bg.wasm') });
 initLogging({ maxLevel: 'trace' })
 
+expect.extend({
+  toAllBeCloseTo: (received, expected) => {
+    if (received.length !== expected.length) {
+      return {
+        message: () => `expected array lengths to match (got ${received.length}, wanted ${expected.length})`,
+        pass: false,
+      };
+    }
+    for (let index = 0; index < received.length; index++) {
+      const got = received[index];
+      const exp = expected[index];
+      if (Math.abs(got - exp) > 0.1) {
+        return {
+          message: () => `got (${got}) not close to expected (${exp}) at index ${index}`,
+          pass: false,
+        }
+      }
+    }
+    return { message: () => '', pass: true };
+  }
+});
+
 describe('Prophet', () => {
   it('can be instantiated', () => {
     const prophet = new Prophet({ optimizer });
@@ -15,34 +37,19 @@ describe('Prophet', () => {
   });
 
   it('can be fit with arrays', () => {
-
-    expect.extend({
-      toAllBeCloseTo: (received, expected) => {
-        if (received.length !== expected.length) {
-          return {
-            message: () => `expected array lengths to match (got ${received.length}, wanted ${expected.length})`,
-            pass: false,
-          };
-        }
-        for (let index = 0; index < received.length; index++) {
-          const got = received[index];
-          const exp = expected[index];
-          if (Math.abs(got - exp) > 0.1) {
-            return {
-              message: () => `got (${got}) not close to expected (${exp}) at index ${index}`,
-              pass: false,
-            }
-          }
-        }
-        return { message: () => '', pass: true };
-      }
-    });
-
     const prophet = new Prophet({ optimizer });
     prophet.fit(
       { ds: TRAINING_DS, y: TRAINING_Y },
       { seed: 100 } as ProphetOptimizeOptions,
     );
+    const preds = prophet.predict({ ds: PREDICTION_DS });
+    //@ts-ignore
+    expect(preds.yhat.point).toAllBeCloseTo(EXPECTED_YHAT);
+  });
+
+  it('can be fit with the default optimizer', () => {
+    const prophet = new Prophet();
+    prophet.fit({ ds: TRAINING_DS, y: TRAINING_Y });
     const preds = prophet.predict({ ds: PREDICTION_DS });
     //@ts-ignore
     expect(preds.yhat.point).toAllBeCloseTo(EXPECTED_YHAT);
