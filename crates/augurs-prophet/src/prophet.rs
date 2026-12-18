@@ -610,6 +610,34 @@ mod test_seasonal {
         }
     }
 
+    /// The angle addition formulas are as accurate as computing each order
+    /// directly, for high orders and dates far from the epoch: either way,
+    /// order `k` inherits `k` times the rounding error of the angle itself.
+    #[test]
+    fn fourier_series_accuracy() {
+        let ds: Vec<TimestampSeconds> = (0..90 * 288).map(|i| 1_700_000_000 + i * 300).collect();
+        let order = 50;
+        let mat =
+            Prophet::<()>::fourier_series(&ds, 1.0.try_into().unwrap(), order.try_into().unwrap());
+        let max_angle = *ds.last().unwrap() as f64 / 86400.0 * std::f64::consts::TAU;
+        for (k, pair) in mat.chunks(2).enumerate() {
+            let k = k as i64 + 1;
+            let tolerance = k as f64 * 4.0 * f64::EPSILON * max_angle;
+            for (i, &ds) in ds.iter().enumerate() {
+                // Reduce the angle exactly, with integers.
+                let angle = std::f64::consts::TAU * (k * ds).rem_euclid(86400) as f64 / 86400.0;
+                assert!(
+                    (pair[0][i] - angle.sin()).abs() < tolerance,
+                    "sin, order {k}, {i}"
+                );
+                assert!(
+                    (pair[1][i] - angle.cos()).abs() < tolerance,
+                    "cos, order {k}, {i}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn fourier_series_yearly() {
         let data = daily_univariate_ts();
@@ -806,12 +834,16 @@ mod test_custom_seasonal {
             })
             .collect_vec();
         // Check that each of the condition features is zero everywhere except
-        // where the condition column is true.
+        // where the condition column is true. (It can be zero there too, at
+        // the start of each period.)
         for (_, condition_feature) in condition_features {
             assert_eq!(condition_col.len(), condition_feature.len());
             for (cond, f) in condition_col.iter().zip(condition_feature) {
-                assert_eq!(*f != 0.0, *cond);
+                if !cond {
+                    assert_eq!(*f, 0.0);
+                }
             }
+            assert!(condition_feature.iter().any(|f| *f != 0.0));
         }
     }
 }
