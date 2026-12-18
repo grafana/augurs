@@ -80,5 +80,10 @@ jobs:
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         env:
           GITHUB_TOKEN: ${{ steps.get-github-token.outputs.token }}
+          # cargo-semver-checks builds rustdoc for `augurs` with almost every
+          # feature, including `prophet-compile-cmdstan`. augurs-prophet's
+          # build script needs a Stan installation for that unless it's in a
+          # docs.rs build, and rustdoc is all semver-checks needs.
+          DOCS_RS: "1"
         with:
           command: release-pr
