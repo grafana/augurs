@@ -81,8 +81,13 @@ impl NativeOptimizer {
     ///
     /// The cache holds one factorisation, which takes about
     /// `8 * T * (P + K)` bytes for `T` points, `K` seasonality, holiday and
-    /// regressor features and `P = 2 + K + n_changepoints`: about 18 MB for
-    /// 90 days of 5-minutely data with the default options.
+    /// regressor features and `P = 2 + K + n_changepoints`: about 12 MB for
+    /// 90 days of 5-minutely data with the default options. It is freed when
+    /// the optimizer and all its clones are dropped.
+    ///
+    /// A fit that misses the cache costs a little more than one without a
+    /// cache, as it stores its factorisation, so this only helps if most fits
+    /// share their timestamps with the fit before.
     ///
     /// Clones of this optimizer share its cache, including across threads.
     ///
