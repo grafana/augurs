@@ -20,3 +20,28 @@ export function getSize() {
     height: window.innerHeight / denominator,
   };
 }
+
+// Wrap an async function so only one call runs at a time. A call made while
+// one is running doesn't start another: only the most recent such call's
+// argument is kept, and it runs once the current one finishes. The demo
+// workers' fitPredict replaces the worker's onmessage, so overlapping calls
+// would draw an older request's result.
+export function oneAtATime(fn) {
+  let running = false;
+  let pending = false;
+  let nextArg;
+  return async (arg) => {
+    nextArg = arg;
+    pending = true;
+    if (running) return;
+    running = true;
+    try {
+      while (pending) {
+        pending = false;
+        await fn(nextArg);
+      }
+    } finally {
+      running = false;
+    }
+  };
+}

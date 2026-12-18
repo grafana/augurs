@@ -1,6 +1,6 @@
 import uPlot from "./dist/uPlot/uPlot.esm.js";
 
-import { getSize } from "./helpers.js";
+import { getSize, oneAtATime } from "./helpers.js";
 import { legendAsTooltipPlugin } from "./plugins.js";
 
 const df = {
@@ -1320,10 +1320,11 @@ async function main() {
     document.getElementById("mstl-title").innerText =
       `Forecasting with MSTL - done in ${elapsed}ms`;
   }
-  runMSTL(undefined);
+  const update = oneAtATime(runMSTL);
+  update(undefined);
   document.getElementById("mstl-interval-width").addEventListener("input", function() {
     const intervalWidth = parseFloat(this.value);
-    runMSTL({ intervalWidth });
+    update({ intervalWidth });
   })
 }
 

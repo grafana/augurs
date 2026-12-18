@@ -1,7 +1,7 @@
 import uPlot from "./dist/uPlot/uPlot.esm.js";
 import { Worker } from "worker-with-import-map";
 
-import { getSize } from "./helpers.js";
+import { getSize, oneAtATime } from "./helpers.js";
 import { legendAsTooltipPlugin } from "./plugins.js";
 
 const df = {
@@ -1316,10 +1316,11 @@ async function main() {
       document.getElementById("prophet-title").innerText =
         `Forecasting with Prophet - done in ${elapsed}ms`;
   }
-  runProphet(undefined)
-  document.getElementById("prophet-interval-width").addEventListener("change", function() {
+  const update = oneAtATime(runProphet);
+  update(undefined);
+  document.getElementById("prophet-interval-width").addEventListener("input", function() {
     const intervalWidth = parseFloat(this.value);
-    runProphet({ intervalWidth });
+    update({ intervalWidth });
   })
 }
 
