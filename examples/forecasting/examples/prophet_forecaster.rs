@@ -1,8 +1,8 @@
-//! Example of using the Prophet model with the wasmstan optimizer.
+//! Example of using the Prophet model with a `Forecaster`.
 
 use augurs::{
     forecaster::{transforms::MinMaxScaler, Forecaster, Transformer},
-    prophet::{wasmstan::WasmstanOptimizer, Prophet, TrainingData},
+    prophet::{NativeOptimizer, Prophet, TrainingData},
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Set up the model. Create the Prophet model as normal, then convert it to a
     // `ProphetForecaster`.
-    let prophet = Prophet::new(Default::default(), WasmstanOptimizer::new());
+    let prophet = Prophet::new(Default::default(), NativeOptimizer::new());
     let prophet_forecaster = prophet.into_forecaster(data.clone(), Default::default());
 
     // Finally create a Forecaster using those transforms.

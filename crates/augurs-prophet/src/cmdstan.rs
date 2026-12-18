@@ -6,6 +6,12 @@
 //! That executable can then be used to optimize or sample from the model,
 //! passing data in and out over the filesystem.
 //!
+//! # Deprecated
+//!
+//! This optimizer is deprecated in favour of [`NativeOptimizer`](crate::NativeOptimizer),
+//! which finds essentially the same optimum much more quickly without needing Stan.
+//! It will be removed once `NativeOptimizer` supports sampling.
+//!
 //! # Usage
 //!
 //! There are two ways to use this optimizer:

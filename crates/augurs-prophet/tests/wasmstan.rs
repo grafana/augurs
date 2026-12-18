@@ -1,7 +1,10 @@
 #![allow(missing_docs)]
+use std::collections::HashMap;
+
 use augurs_prophet::{
-    optimizer::OptimizeOpts, wasmstan::WasmstanOptimizer, PredictionData, TimestampSeconds,
-    TrainingData,
+    optimizer::OptimizeOpts, wasmstan::WasmstanOptimizer, FeatureMode, GrowthType, Holiday,
+    HolidayOccurrence, NativeOptimizer, Optimizer, PredictionData, Predictions, Regressor,
+    TimestampSeconds, TrainingData,
 };
 use augurs_testing::assert_all_close;
 
@@ -57,6 +60,159 @@ fn wasmstan_nans() {
     let predictions = prophet.predict(Some(prediction_data)).unwrap();
     tracing::info!("done");
     assert_all_close(&predictions.yhat.point, EXPECTED);
+}
+
+/// Fit the same model with the native and wasmstan optimizers, returning
+/// both sets of predictions.
+fn fit_both(
+    opts: ProphetOptions,
+    regressors: &[(&str, Regressor)],
+    train: TrainingData,
+    predict: PredictionData,
+) -> (Predictions, Predictions) {
+    fn fit<O: Optimizer>(
+        mut prophet: Prophet<O>,
+        regressors: &[(&str, Regressor)],
+        train: TrainingData,
+        predict: PredictionData,
+    ) -> Predictions {
+        for (name, regressor) in regressors {
+            prophet.add_regressor(name.to_string(), regressor.clone());
+        }
+        prophet.fit(train, Default::default()).unwrap();
+        prophet.predict(predict).unwrap()
+    }
+    (
+        fit(
+            Prophet::new(opts.clone(), NativeOptimizer::new()),
+            regressors,
+            train.clone(),
+            predict.clone(),
+        ),
+        fit(
+            Prophet::new(opts, WasmstanOptimizer::new()),
+            regressors,
+            train,
+            predict,
+        ),
+    )
+}
+
+/// Assert that the native optimizer's predictions match wasmstan's, to within
+/// `tol` times the range of the wasmstan predictions.
+fn assert_matches(name: &str, native: &Predictions, wasmstan: &Predictions, tol: f64) {
+    let (n, w) = (&native.yhat.point, &wasmstan.yhat.point);
+    assert_eq!(n.len(), w.len());
+    let range = w.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - w.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_diff = n
+        .iter()
+        .zip(w)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    assert!(
+        max_diff <= tol * range.max(1e-12),
+        "{name}: native and wasmstan predictions differ by up to {max_diff} (range {range})"
+    );
+}
+
+fn training_data() -> TrainingData {
+    TrainingData::new(TRAINING_DS.to_vec(), TRAINING_Y.to_vec()).unwrap()
+}
+
+fn prediction_data() -> PredictionData {
+    PredictionData::new(PREDICTION_DS.to_vec())
+}
+
+/// Deterministic, smooth-ish values in `[-1, 1]` for use as regressors.
+fn wiggle(n: usize, freq: f64) -> Vec<f64> {
+    (0..n).map(|i| (i as f64 * freq).sin()).collect()
+}
+
+/// Final estimates from the two optimizers differ slightly, because L-BFGS on
+/// Prophet's objective amplifies rounding differences (see the `NativeOptimizer` docs).
+const TOL: f64 = 1e-2;
+
+#[test]
+fn native_matches_wasmstan_linear() {
+    let (n, w) = fit_both(Default::default(), &[], training_data(), prediction_data());
+    assert_matches("linear", &n, &w, TOL);
+    assert_all_close(&n.yhat.point, EXPECTED);
+}
+
+#[test]
+fn native_matches_wasmstan_multiplicative() {
+    let opts = ProphetOptions {
+        seasonality_mode: FeatureMode::Multiplicative,
+        ..Default::default()
+    };
+    let (n, w) = fit_both(opts, &[], training_data(), prediction_data());
+    assert_matches("multiplicative", &n, &w, TOL);
+}
+
+#[test]
+fn native_matches_wasmstan_logistic() {
+    let opts = ProphetOptions {
+        growth: GrowthType::Logistic,
+        ..Default::default()
+    };
+    let train = training_data()
+        .with_cap(vec![1.0; TRAINING_DS.len()])
+        .unwrap();
+    let predict = prediction_data()
+        .with_cap(vec![1.0; PREDICTION_DS.len()])
+        .unwrap();
+    let (n, w) = fit_both(opts, &[], train, predict);
+    assert_matches("logistic", &n, &w, TOL);
+}
+
+#[test]
+fn native_matches_wasmstan_flat() {
+    let opts = ProphetOptions {
+        growth: GrowthType::Flat,
+        ..Default::default()
+    };
+    let (n, w) = fit_both(opts, &[], training_data(), prediction_data());
+    assert_matches("flat", &n, &w, TOL);
+}
+
+#[test]
+fn native_matches_wasmstan_regressors_and_holidays() {
+    let mut opts = ProphetOptions::default();
+    let day = TRAINING_DS[TRAINING_DS.len() / 2];
+    opts.holidays.insert(
+        "event".to_string(),
+        Holiday::new(vec![HolidayOccurrence::new(day, day + 3 * 3600)]),
+    );
+    let regressors = [
+        ("add", Regressor::additive()),
+        ("mul", Regressor::multiplicative()),
+    ];
+    let regressor_data = |n| {
+        HashMap::from([
+            ("add".to_string(), wiggle(n, 0.05)),
+            ("mul".to_string(), wiggle(n, 0.013)),
+        ])
+    };
+    let train = training_data()
+        .with_regressors(regressor_data(TRAINING_DS.len()))
+        .unwrap();
+    let predict = prediction_data()
+        .with_regressors(regressor_data(PREDICTION_DS.len()))
+        .unwrap();
+    let (n, w) = fit_both(opts, &regressors, train, predict);
+    assert_matches("regressors and holidays", &n, &w, TOL);
+}
+
+#[test]
+fn native_matches_wasmstan_nans() {
+    let mut y = TRAINING_Y.to_vec();
+    for i in [5, 100, 200, 300] {
+        y[i] = f64::NAN;
+    }
+    let train = TrainingData::new(TRAINING_DS.to_vec(), y).unwrap();
+    let (n, w) = fit_both(Default::default(), &[], train, prediction_data());
+    assert_matches("nans", &n, &w, TOL);
 }
 
 static TRAINING_DS: &[TimestampSeconds] = &[

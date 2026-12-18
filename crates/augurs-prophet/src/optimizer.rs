@@ -9,17 +9,9 @@
 //! likelihood estimate (or maximum a-priori estimates) of the
 //! parameters.
 //!
-//! The `cmdstan` feature of this crate provides an implementation
-//! of the `Optimize` trait that uses `cmdstan` to do the same.
-//! This requires a working installation of `cmdstan`.
-//!
-//! The `libstan` feature uses FFI calls to call out to the Stan
-//! C++ library to do the same. This requires a C++ compiler.
-//!
-// TODO: actually add these features.
-// TODO: come up with a way of doing something in WASM. Maybe
-//       WASM Components?
-// TODO: write a pure Rust optimizer for the default case.
+//! [`NativeOptimizer`](crate::NativeOptimizer) does the same in pure Rust,
+//! and is the recommended implementation. The deprecated `cmdstan` and
+//! `wasmstan` features provide implementations which run Stan itself.
 
 use std::{fmt, sync::Arc};
 

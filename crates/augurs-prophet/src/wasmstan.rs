@@ -15,6 +15,12 @@
 //! Note that this optimizer runs rather slowly in debug mode, but benchmarks show
 //! it to be competitive with `cmdstan` in release mode.
 //!
+//! # Deprecated
+//!
+//! This optimizer is deprecated in favour of [`NativeOptimizer`](crate::NativeOptimizer),
+//! which finds essentially the same optimum much more quickly without needing Stan or Wasmtime.
+//! It will be removed once `NativeOptimizer` supports sampling.
+//!
 //! [repo]: https://github.com/grafana/augurs/tree/main/components/cpp/prophet-wasmstan
 
 use std::fmt;

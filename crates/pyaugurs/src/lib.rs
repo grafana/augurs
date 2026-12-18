@@ -13,6 +13,7 @@ mod distance;
 pub mod dtw;
 pub mod ets;
 pub mod mstl;
+pub mod prophet;
 pub mod seasons;
 pub mod trend;
 
@@ -112,5 +113,6 @@ fn augurs(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<distance::DistanceMatrix>()?;
     m.add_class::<dtw::Dtw>()?;
     m.add_function(wrap_pyfunction!(seasons::seasonalities, m)?)?;
+    m.add_function(wrap_pyfunction!(prophet::optimize_prophet, m)?)?;
     Ok(())
 }

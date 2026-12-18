@@ -1,6 +1,6 @@
 # Forecasting with Prophet
 
-This tutorial will guide you through using Facebook's Prophet forecasting model with the WebAssembly-based Stan backend in `augurs`. Prophet is particularly well-suited for time series that have strong seasonal effects and multiple seasons.
+This tutorial will guide you through using Facebook's Prophet forecasting model in `augurs`. Prophet is particularly well-suited for time series that have strong seasonal effects and multiple seasons.
 
 ## Prerequisites
 
@@ -8,7 +8,7 @@ First, add the necessary features to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-augurs = { version = "0.6.0", features = ["prophet", "prophet-wasmstan"] }
+augurs = { version = "0.6.0", features = ["prophet"] }
 ```
 
 ## Basic Prophet Forecasting
@@ -17,7 +17,7 @@ Let's start with a simple example:
 
 ```rust,no_run
 # extern crate augurs;
-use augurs::prophet::{Prophet, TrainingData, wasmstan::WasmstanOptimizer};
+use augurs::prophet::{NativeOptimizer, Prophet, TrainingData};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create timestamps (as Unix timestamps)
@@ -36,8 +36,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create training data
     let data = TrainingData::new(timestamps, values)?;
 
-    // Initialize Prophet with WASMSTAN optimizer
-    let optimizer = WasmstanOptimizer::new();
+    // Initialize Prophet with the built-in optimizer
+    let optimizer = NativeOptimizer::new();
     let mut prophet = Prophet::new(Default::default(), optimizer);
 
     // Fit the model
@@ -61,7 +61,7 @@ Prophet allows you to include additional regressors to improve your forecasts:
 ```rust,no_run
 # extern crate augurs;
 use std::collections::HashMap;
-use augurs::prophet::{Prophet, TrainingData, Regressor, wasmstan::WasmstanOptimizer};
+use augurs::prophet::{NativeOptimizer, Prophet, TrainingData, Regressor};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create timestamps and values as before
@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_regressors(regressors)?;
 
     // Initialize Prophet
-    let optimizer = WasmstanOptimizer::new();
+    let optimizer = NativeOptimizer::new();
     let mut prophet = Prophet::new(Default::default(), optimizer);
 
     // Add regressors with their modes
@@ -110,7 +110,7 @@ Prophet offers several customization options:
 use augurs::prophet::{
     Prophet, TrainingData, ProphetOptions, FeatureMode,
     GrowthType, SeasonalityOption,
-    wasmstan::WasmstanOptimizer,
+    NativeOptimizer,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -126,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    let optimizer = WasmstanOptimizer::new();
+    let optimizer = NativeOptimizer::new();
     let mut prophet = Prophet::new(options, optimizer);
 
     // Proceed with fitting and prediction...
@@ -142,11 +142,11 @@ to predict. It must also contain the same regressors as the training data:
 
 ```rust,no_run
 # extern crate augurs;
-use augurs::prophet::{Prophet, PredictionData, wasmstan::WasmstanOptimizer};
+use augurs::prophet::{NativeOptimizer, Prophet, PredictionData};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Setup and fit model as before...
-    # let optimizer = WasmstanOptimizer::new();
+    # let optimizer = NativeOptimizer::new();
     # let mut prophet = Prophet::new(Default::default(), optimizer);
 
     let prediction_data = PredictionData::new(vec![
@@ -177,8 +177,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
    - Use multiplicative seasonality when variations scale with the trend
 
 3. **Performance Considerations**
-   - WASMSTAN runs inside a WASM runtime and may be slower than native code
-   - For server-side applications, consider using the `prophet-cmdstan` feature instead
+   - `NativeOptimizer` is the fastest optimizer, and works everywhere including WebAssembly
+   - The `prophet-wasmstan` and `prophet-cmdstan` optimizers are deprecated
    - Large datasets may require more computation time
 
 ## Troubleshooting

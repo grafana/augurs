@@ -2,6 +2,7 @@
 use std::{
     collections::HashMap,
     num::{NonZeroU32, TryFromIntError},
+    sync::Arc,
 };
 
 use js_sys::Float64Array;
@@ -10,7 +11,7 @@ use tsify_next::Tsify;
 use wasm_bindgen::prelude::*;
 
 use augurs_core_js::{Forecast, ForecastIntervals};
-use augurs_prophet::PositiveFloat;
+use augurs_prophet::{optimizer::Optimizer, NativeOptimizer, PositiveFloat};
 
 // We just take an untyped Function here, but we'll use the `Tsify` macro to
 // customize the type in `ProphetOptions`. Here we add the JSDoc and type
@@ -21,14 +22,13 @@ const OPTIMIZER_FUNCTION: &'static str = r#"
  * A function which calculates and returns the maximum likelihood estimate
  * of the Prophet Stan model parameters.
  *
- * In the R and Python libraries, and in `augurs-prophet`, the `cmdstan`
- * optimizer is used. This isn't available in a browser context, but the
- * `@bsull/augurs-prophet-wasmstan` package provides an `optimizer` function
- * which uses a version of Stan compiled to WebAssembly to run the exact
- * same procedure client-side, bypassing the filesystem.
+ * You don't need to provide one: by default Prophet uses a built-in
+ * optimizer which finds essentially the same estimate as Stan, the optimizer
+ * used by the R and Python libraries, much more quickly.
  *
- * You will probably want to just use `@bsull/augurs-prophet-wasmstan`'s
- * `optimizer` export.
+ * The `@bsull/augurs-prophet-wasmstan` package provides an `optimizer` which
+ * runs Stan compiled to WebAssembly instead, but it is deprecated, and will be
+ * removed once the built-in optimizer supports sampling.
  *
  * @param init - The initial parameters for the optimization.
  * @param data - JSON representation of the data for the optimization.
@@ -97,16 +97,15 @@ impl augurs_prophet::Optimizer for JsOptimizer {
 /// Prophet is a forecasting procedure designed for automated forecasting
 /// at scale with minimal manual input.
 ///
-/// Create a new Prophet instance with the constructor, passing in an optimizer
-/// and some other optional arguments.
+/// Create a new Prophet instance with the constructor, passing in any
+/// options.
 ///
 /// # Example
 ///
 /// ```javascript
 /// import { Prophet } from '@bsull/augurs';
-/// import { optimizer } from '@bsull/augurs-prophet-wasmstan';
 ///
-/// const prophet = new Prophet({ optimizer });
+/// const prophet = new Prophet();
 /// const ds = [
 ///   1704067200n, 1704871384n, 1705675569n, 1706479753n, 1707283938n, 1708088123n,
 ///   1708892307n, 1709696492n, 1710500676n, 1711304861n, 1712109046n, 1712913230n,
@@ -122,7 +121,7 @@ impl augurs_prophet::Optimizer for JsOptimizer {
 #[derive(Debug)]
 #[wasm_bindgen]
 pub struct Prophet {
-    inner: augurs_prophet::Prophet<JsOptimizer>,
+    inner: augurs_prophet::Prophet<Arc<dyn Optimizer>>,
     level: Option<f64>,
 }
 
@@ -130,9 +129,9 @@ pub struct Prophet {
 impl Prophet {
     /// Create a new Prophet model.
     #[wasm_bindgen(constructor)]
-    pub fn new(opts: Options) -> Result<Prophet, JsError> {
-        let (optimizer, opts): (JsOptimizer, augurs_prophet::OptProphetOptions) =
-            opts.try_into()?;
+    pub fn new(opts: Option<Options>) -> Result<Prophet, JsError> {
+        let (optimizer, opts): (Arc<dyn Optimizer>, augurs_prophet::OptProphetOptions) =
+            opts.unwrap_or_default().try_into()?;
         let level = opts.interval_width.map(Into::into);
         Ok(Self {
             inner: augurs_prophet::Prophet::new(opts.into(), optimizer),
@@ -1082,11 +1081,9 @@ impl From<augurs_prophet::IncludeHistory> for MakeFutureDataframeOptions {
 
 /// Options for Prophet, after applying defaults.
 ///
-/// The only required field is `optimizer`. See the documentation for
-/// `Optimizer` for more details.
-///
-/// All other options are treated exactly the same as the original
-/// Prophet library; see its [documentation] for more detail.
+/// All fields are optional. Apart from `optimizer`, options are treated
+/// exactly the same as the original Prophet library; see its [documentation]
+/// for more detail.
 ///
 /// [documentation]: https://facebook.github.io/prophet/docs/quick_start.html
 #[derive(Clone, Debug, Default, Deserialize, Tsify)]
@@ -1096,10 +1093,11 @@ pub struct Options {
     /// Optimizer, used to find the maximum likelihood estimate of the
     /// Prophet Stan model parameters.
     ///
-    /// See the documentation for `ProphetOptions` for more details.
-    #[serde(with = "serde_wasm_bindgen::preserve")]
-    #[tsify(type = "ProphetOptimizer")]
-    pub optimizer: js_sys::Object,
+    /// Defaults to a built-in optimizer, which finds essentially the same estimate as Stan.
+    /// See the documentation for `ProphetOptimizer` for more details.
+    #[serde(default, with = "serde_wasm_bindgen::preserve")]
+    #[tsify(type = "ProphetOptimizer", optional)]
+    pub optimizer: JsValue,
 
     /// The type of growth (trend) to use.
     ///
@@ -1234,18 +1232,24 @@ pub struct Options {
     pub holidays_mode: Option<FeatureMode>,
 }
 
-impl TryFrom<Options> for (JsOptimizer, augurs_prophet::OptProphetOptions) {
+impl TryFrom<Options> for (Arc<dyn Optimizer>, augurs_prophet::OptProphetOptions) {
     type Error = JsError;
 
     fn try_from(value: Options) -> Result<Self, Self::Error> {
-        let Ok(val) = js_sys::Reflect::get(&value.optimizer, &js_sys::JsString::from("optimize"))
-        else {
-            return Err(JsError::new("optimizer does not have `optimize` property"));
-        };
-        if !val.is_function() {
-            return Err(JsError::new("optimizer.optimize is not a function"));
-        };
-        let optimizer = JsOptimizer { func: val.into() };
+        let optimizer: Arc<dyn Optimizer> =
+            if value.optimizer.is_undefined() || value.optimizer.is_null() {
+                Arc::new(NativeOptimizer::new())
+            } else {
+                let Ok(val) =
+                    js_sys::Reflect::get(&value.optimizer, &js_sys::JsString::from("optimize"))
+                else {
+                    return Err(JsError::new("optimizer does not have `optimize` property"));
+                };
+                if !val.is_function() {
+                    return Err(JsError::new("optimizer.optimize is not a function"));
+                };
+                Arc::new(JsOptimizer { func: val.into() })
+            };
         let opts = augurs_prophet::OptProphetOptions {
             growth: value.growth.map(Into::into),
             changepoints: value.changepoints,
