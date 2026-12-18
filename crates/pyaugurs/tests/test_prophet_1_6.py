@@ -32,6 +32,7 @@ def test_changepoint_window_matches_prophet():
         (("2022-01-01", "soon"), "valid dates"),
         (("2022-01-01", pd.NaT), "valid dates"),
         ((pd.Timestamp("2022-01-01", tz="UTC"), "2022-06-01"), "timezone"),
+        (("2022-01-01T00:00:00+05:00", "2022-06-01"), "timezone"),
         (("2022-06-01", "2022-01-01"), "start must be before its end"),
     ],
 )
@@ -39,6 +40,13 @@ def test_invalid_changepoint_window(window, match):
     for model in [prophet.Prophet, Prophet]:
         with pytest.raises(ValueError, match=match):
             model(changepoint_range=window)
+
+
+@pytest.mark.parametrize("value", [["2022-01-01", "2022-06-01"], "0.8"])
+def test_invalid_changepoint_range(value):
+    for model in [prophet.Prophet, Prophet]:
+        with pytest.raises(ValueError, match="must be a number in \\[0, 1\\] or a \\(start, end\\) tuple"):
+            model(changepoint_range=value)
 
 
 def test_changepoint_window_outside_data():

@@ -672,7 +672,11 @@ impl Prophet {
                 // As in Python prophet, a range of 0 leaves no room for changepoints.
                 "changepoint_range" => match value.cast::<PyTuple>() {
                     Ok(window) => o.changepoint_window = Some(changepoint_window(window)?),
-                    Err(_) => match value.extract()? {
+                    Err(_) => match value.extract().map_err(|_| {
+                        PyValueError::new_err(
+                            "changepoint_range must be a number in [0, 1] or a (start, end) tuple of dates",
+                        )
+                    })? {
                         0.0 => o.n_changepoints = Some(0),
                         range => o.changepoint_range = Some(positive(range)?),
                     },
@@ -1149,20 +1153,29 @@ fn changepoint_window(window: &Bound<'_, PyTuple>) -> PyResult<(i64, i64)> {
             "changepoint_range tuple must be (start, end)",
         ));
     }
-    let numpy = window.py().import("numpy")?;
+    let py = window.py();
+    let numpy = py.import("numpy")?;
     let seconds = |date: Bound<'_, PyAny>| -> PyResult<i64> {
-        // NumPy would read a number as an offset from the epoch.
+        // pandas and NumPy would read a number as an offset from the epoch.
         if date.is_instance_of::<PyInt>() || date.is_instance_of::<PyFloat>() {
             return Err(PyValueError::new_err(
                 "changepoint_range tuple must contain dates, not numbers",
             ));
         }
+        let invalid = || PyValueError::new_err("changepoint_range tuple must contain valid dates");
+        // Parse as Prophet does, with pandas: NumPy alone would silently
+        // convert a string's timezone to UTC.
+        let date = match py.import("pandas") {
+            Ok(pandas) => pandas
+                .call_method1("Timestamp", (date,))
+                .map_err(|_| invalid())?,
+            Err(_) => date,
+        };
         if date.getattr("tzinfo").is_ok_and(|tz| !tz.is_none()) {
             return Err(PyValueError::new_err(
                 "changepoint_range dates must not have a timezone",
             ));
         }
-        let invalid = || PyValueError::new_err("changepoint_range tuple must contain valid dates");
         let date = numpy
             .call_method1("datetime64", (date, "s"))
             .map_err(|_| invalid())?;
