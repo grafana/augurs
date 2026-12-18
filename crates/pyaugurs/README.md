@@ -119,4 +119,30 @@ m.stan_backend = AugursBackend()
 m.fit(df)
 ```
 
+### Prophet
+
+`augurs.Prophet` is a Prophet model that needs neither Stan nor the `prophet`
+package. It takes the same options as `prophet.Prophet`, apart from holidays
+(use regressors instead) and MCMC sampling, and fits and predicts from the same
+columns, in a pandas DataFrame or a dict of arrays:
+
+```python
+import numpy as np
+import pandas as pd
+
+import augurs as aug
+
+df = pd.DataFrame({
+    "ds": pd.date_range("2024-01-01", periods=400, freq="D"),
+    "y": np.sin(np.arange(400) * 2 * np.pi / 7) + np.arange(400) / 100,
+})
+m = aug.Prophet(interval_width=0.9).fit(df)
+future = pd.DataFrame({"ds": pd.date_range("2025-02-04", periods=30, freq="D")})
+forecast = pd.DataFrame(m.predict(future))  # ds, yhat, yhat_lower, yhat_upper, trend, ...
+
+# Store a fitted model and load it later. Without its history, the JSON is a
+# few KB whatever the length of the training data.
+m = aug.Prophet.from_json(m.to_json(include_history=False))
+```
+
 More to come!

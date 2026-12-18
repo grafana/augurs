@@ -224,6 +224,7 @@ pub struct OptimizeOpts {
 
 /// The optimized parameters.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OptimizedParams {
     /// Base trend growth rate.
     pub k: f64,

@@ -3,14 +3,14 @@ pub(crate) mod predict;
 pub(crate) mod prep;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     num::NonZeroU32,
     sync::Arc,
 };
 
 use itertools::{izip, Itertools};
 use options::ProphetOptions;
-use prep::{ComponentColumns, Modes, Preprocessed, Scales};
+use prep::{ComponentColumns, Modes, ProcessedData, Scales};
 
 use crate::{
     forecaster::ProphetForecaster,
@@ -20,16 +20,29 @@ use crate::{
 };
 
 /// The Prophet time series forecasting model.
+///
+/// With the `serde` feature, a model (fitted or not) can be serialized and
+/// deserialized, for example to store a fitted model and predict with it later.
+/// The optimizer isn't serialized: deserializing uses `O::default()`.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(bound(serialize = "", deserialize = "O: Default"))
+)]
 pub struct Prophet<O> {
     /// Options to be used for fitting.
     opts: ProphetOptions,
 
     /// Extra regressors.
-    regressors: HashMap<String, Regressor>,
+    ///
+    /// Ordered, like `seasonalities`, so that the feature columns come out in
+    /// the same order however the model was built, including when it is
+    /// deserialized; the fitted coefficients are matched to columns by position.
+    regressors: BTreeMap<String, Regressor>,
 
     /// Custom seasonalities.
-    seasonalities: HashMap<String, Seasonality>,
+    seasonalities: BTreeMap<String, Seasonality>,
 
     // TODO: move all of the below into a separate struct.
     // That way we minimize the number of fields in this struct
@@ -48,21 +61,33 @@ pub struct Prophet<O> {
     changepoints_t: Option<Vec<f64>>,
 
     /// The modes of the components.
+    #[cfg_attr(feature = "serde", serde(skip))]
     component_modes: Option<Modes>,
 
     /// The component columns used for training.
+    #[cfg_attr(feature = "serde", serde(skip))]
     train_component_columns: Option<ComponentColumns>,
 
     /// The names of the holidays that were seen in the training data.
     train_holiday_names: Option<HashSet<String>>,
 
     /// The optimizer to use.
+    #[cfg_attr(feature = "serde", serde(skip))]
     optimizer: O,
 
-    /// The processed data used for fitting.
-    processed: Option<Preprocessed>,
+    /// The processed training data.
+    ///
+    /// Used to predict when no data is given; optional when deserializing so
+    /// that a stored model can leave it out.
+    #[cfg_attr(feature = "serde", serde(default))]
+    history: Option<ProcessedData>,
+
+    /// The unique, sorted dates in the training data, used to make future dates.
+    #[cfg_attr(feature = "serde", serde(default))]
+    history_dates: Option<Vec<TimestampSeconds>>,
 
     /// The initial parameters passed to optimization.
+    #[cfg_attr(feature = "serde", serde(skip))]
     init: Option<InitialParams>,
 
     /// The optimized model, if it has been fit.
@@ -77,8 +102,8 @@ impl<O> Prophet<O> {
     pub fn new(opts: ProphetOptions, optimizer: O) -> Self {
         Self {
             opts,
-            regressors: HashMap::new(),
-            seasonalities: HashMap::new(),
+            regressors: BTreeMap::new(),
+            seasonalities: BTreeMap::new(),
             scales: None,
             changepoints: None,
             changepoints_t: None,
@@ -86,7 +111,8 @@ impl<O> Prophet<O> {
             train_component_columns: None,
             train_holiday_names: None,
             optimizer,
-            processed: None,
+            history: None,
+            history_dates: None,
             init: None,
             optimized: None,
         }
@@ -111,6 +137,20 @@ impl<O> Prophet<O> {
         self
     }
 
+    /// The names of the regressors added to the model, which training and
+    /// prediction data must include.
+    pub fn regressor_names(&self) -> impl Iterator<Item = &str> {
+        self.regressors.keys().map(String::as_str)
+    }
+
+    /// The names of the conditions that the model's conditional seasonalities
+    /// use, which training and prediction data must include.
+    pub fn condition_names(&self) -> impl Iterator<Item = &str> {
+        self.seasonalities
+            .values()
+            .filter_map(|s| s.condition_name.as_deref())
+    }
+
     /// Return `true` if the model has been fit, or `false` if not.
     pub fn is_fitted(&self) -> bool {
         self.optimized.is_some()
@@ -120,10 +160,10 @@ impl<O> Prophet<O> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the model has not been fit.
+    /// Returns an error if the model has not been fit, or if `data` is `None`
+    /// and the model has no training history (see [`Error::MissingHistory`]).
     pub fn predict(&self, data: impl Into<Option<PredictionData>>) -> Result<Predictions, Error> {
         let Self {
-            processed: Some(processed),
             optimized: Some(params),
             changepoints_t: Some(changepoints_t),
             scales: Some(scales),
@@ -132,23 +172,21 @@ impl<O> Prophet<O> {
         else {
             return Err(Error::ModelNotFit);
         };
-        let data = data.into();
-        let df = data
-            .map(|data| {
+        let df = match data.into() {
+            Some(data) => {
                 let training_data = TrainingData {
                     n: data.n,
-                    ds: data.ds.clone(),
+                    ds: data.ds,
                     y: vec![],
-                    cap: data.cap.clone(),
-                    floor: data.floor.clone(),
-                    seasonality_conditions: data.seasonality_conditions.clone(),
-                    x: data.x.clone(),
+                    cap: data.cap,
+                    floor: data.floor,
+                    seasonality_conditions: data.seasonality_conditions,
+                    x: data.x,
                 };
-                self.setup_dataframe(training_data, Some(scales.clone()))
-                    .map(|(df, _)| df)
-            })
-            .transpose()?
-            .unwrap_or_else(|| processed.history.clone());
+                self.setup_dataframe(training_data, Some(scales.clone()))?.0
+            }
+            None => self.history.clone().ok_or(Error::MissingHistory)?,
+        };
 
         let mut trend = self.predict_trend(
             &df.t,
@@ -177,7 +215,7 @@ impl<O> Prophet<O> {
         if self.opts.uncertainty_samples > 0 {
             self.predict_uncertainty(
                 &df,
-                &features,
+                &seasonal_components,
                 params,
                 changepoints_t,
                 &mut yhat,
@@ -210,15 +248,17 @@ impl<O> Prophet<O> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the model has not been fit.
+    /// Returns an error if the model has not been fit, or has no training
+    /// history (see [`Error::MissingHistory`]).
     pub fn make_future_dataframe(
         &self,
         horizon: NonZeroU32,
         include_history: IncludeHistory,
     ) -> Result<PredictionData, Error> {
-        let Some(Preprocessed { history_dates, .. }) = &self.processed else {
+        if !self.is_fitted() {
             return Err(Error::ModelNotFit);
-        };
+        }
+        let history_dates = self.history_dates.as_ref().ok_or(Error::MissingHistory)?;
         let freq = Self::infer_freq(history_dates)?;
         let last_date = *history_dates.last().ok_or(Error::NotEnoughData)?;
         let n = (horizon.get() as u64 + 1) as TimestampSeconds;
@@ -300,7 +340,8 @@ impl<O: Optimizer + 'static> Prophet<O> {
             changepoints_t: self.changepoints_t,
             init: self.init,
             scales: self.scales,
-            processed: self.processed,
+            history: self.history,
+            history_dates: self.history_dates,
             seasonalities: self.seasonalities,
             component_modes: self.component_modes,
             train_holiday_names: self.train_holiday_names,
@@ -360,7 +401,8 @@ impl<O: Optimizer> Prophet<O> {
                     .map_err(|e| Error::OptimizationFailed(e.to_string()))?
             };
         self.optimized = Some(optimized);
-        self.processed = Some(preprocessed);
+        self.history = Some(preprocessed.history);
+        self.history_dates = Some(preprocessed.history_dates);
         self.init = Some(init);
         Ok(())
     }
@@ -654,7 +696,7 @@ mod test_custom_seasonal {
             component_columns,
             ..
         } = prophet
-            .make_all_features(&prophet.processed.as_ref().unwrap().history)
+            .make_all_features(prophet.history.as_ref().unwrap())
             .unwrap();
 
         assert_eq!(
@@ -753,7 +795,7 @@ mod test_custom_seasonal {
         prophet.predict(None).unwrap();
 
         let Features { features, .. } = prophet
-            .make_all_features(&prophet.processed.as_ref().unwrap().history)
+            .make_all_features(prophet.history.as_ref().unwrap())
             .unwrap();
         let condition_features = features
             .names
@@ -920,5 +962,124 @@ mod test_fit {
         let mut prophet = Prophet::new(Default::default(), opt);
         // Should not panic.
         prophet.fit(train.clone(), Default::default()).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod test_serde {
+    use std::collections::HashMap;
+
+    use augurs_testing::assert_all_close;
+
+    use crate::{
+        testdata::{daily_univariate_ts, train_test_splitn},
+        Error, Holiday, HolidayOccurrence, NativeOptimizer, PredictionData, Prophet,
+        ProphetOptions, Regressor, Seasonality, TimestampSeconds,
+    };
+
+    // Several regressors and seasonalities, so that a model whose features
+    // came out in a different order after deserializing would predict differently.
+    fn regressors(ds: &[TimestampSeconds]) -> HashMap<String, Vec<f64>> {
+        let day = |t: &TimestampSeconds| (t / 86_400) as f64;
+        HashMap::from([
+            (
+                "a".to_string(),
+                ds.iter().map(|t| (day(t) / 3.0).sin()).collect(),
+            ),
+            (
+                "b".to_string(),
+                ds.iter()
+                    .map(|t| (day(t) % 7.0 == 0.0) as u8 as f64)
+                    .collect(),
+            ),
+            (
+                "c".to_string(),
+                ds.iter().map(|t| (day(t) / 11.0).cos() * 5.0).collect(),
+            ),
+        ])
+    }
+
+    fn conditions(ds: &[TimestampSeconds]) -> HashMap<String, Vec<bool>> {
+        HashMap::from([(
+            "weekend".to_string(),
+            ds.iter().map(|t| (t / 86_400 + 4) % 7 >= 5).collect(),
+        )])
+    }
+
+    #[test]
+    fn round_trip_predicts_the_same() {
+        let (train, test) = train_test_splitn(daily_univariate_ts(), 30);
+        let holiday = Holiday::new(
+            train
+                .ds
+                .iter()
+                .step_by(45)
+                .map(|&d| HolidayOccurrence::for_day(d))
+                .collect(),
+        );
+        let opts = ProphetOptions {
+            holidays: [("h".to_string(), holiday)].into(),
+            uncertainty_samples: 0,
+            ..Default::default()
+        };
+        let mut prophet = Prophet::new(opts, NativeOptimizer::new());
+        for name in ["a", "b", "c"] {
+            prophet.add_regressor(name.to_string(), Regressor::additive());
+        }
+        prophet
+            .add_seasonality(
+                "monthly".to_string(),
+                Seasonality::new(30.5.try_into().unwrap(), 5.try_into().unwrap()),
+            )
+            .unwrap()
+            .add_seasonality(
+                "weekend_daily".to_string(),
+                Seasonality::new(1.0.try_into().unwrap(), 3.try_into().unwrap())
+                    .with_condition("weekend".to_string()),
+            )
+            .unwrap();
+        let train = train
+            .clone()
+            .with_regressors(regressors(&train.ds))
+            .unwrap()
+            .with_seasonality_conditions(conditions(&train.ds))
+            .unwrap();
+        prophet.fit(train, Default::default()).unwrap();
+
+        let future = || {
+            PredictionData::new(test.ds.clone())
+                .with_regressors(regressors(&test.ds))
+                .unwrap()
+                .with_seasonality_conditions(conditions(&test.ds))
+                .unwrap()
+        };
+        let expected = prophet.predict(future()).unwrap();
+
+        let json = serde_json::to_value(&prophet).unwrap();
+        let restored: Prophet<NativeOptimizer> = serde_json::from_value(json.clone()).unwrap();
+        assert_all_close(
+            &restored.predict(future()).unwrap().yhat.point,
+            &expected.yhat.point,
+        );
+        assert_all_close(
+            &restored.predict(None).unwrap().yhat.point,
+            &prophet.predict(None).unwrap().yhat.point,
+        );
+
+        // A model stored without its history still predicts on given dates.
+        let mut json = json;
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("history");
+        fields.remove("history_dates");
+        let restored: Prophet<NativeOptimizer> = serde_json::from_value(json).unwrap();
+        assert_all_close(
+            &restored.predict(future()).unwrap().yhat.point,
+            &expected.yhat.point,
+        );
+        assert!(matches!(restored.predict(None), Err(Error::MissingHistory)));
+        assert!(matches!(
+            restored.make_future_dataframe(1.try_into().unwrap(), crate::IncludeHistory::No),
+            Err(Error::MissingHistory)
+        ));
     }
 }

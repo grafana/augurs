@@ -71,11 +71,23 @@ pub enum Error {
     /// of the range of the training data.
     #[error("Changepoints must fall within training data")]
     ChangepointsOutOfRange,
+    /// The changepoint range was greater than 1.
+    ///
+    /// It is the proportion of the history in which changepoints are placed.
+    #[error("Invalid changepoint range: {0}; must be greater than 0.0 and at most 1.0")]
+    InvalidChangepointRange(f64),
     /// The Prophet model has not yet been fit.
     ///
     /// Fit the model first using [`Prophet::fit`](crate::Prophet::fit).
     #[error("Model has not been fit")]
     ModelNotFit,
+    /// The model has no training history, so it can't predict without data
+    /// or make future dates.
+    ///
+    /// This happens with a model deserialized without its history; pass the
+    /// dates to predict on instead.
+    #[error("Model has no training history; pass the data to predict on")]
+    MissingHistory,
     /// It was not possible to infer the frequency of the dates.
     ///
     /// This can happen if the dates are not evenly spaced, and
