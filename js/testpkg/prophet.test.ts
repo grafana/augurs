@@ -36,6 +36,13 @@ describe('Prophet', () => {
     native.predict().yhat.point.forEach((p, i) => expect(p).toBeCloseTo(expected[i], 1));
   });
 
+  it('can be fit to a constant series', () => {
+    const prophet = new Prophet();
+    prophet.fit({ ds, y: Array(ds.length).fill(0) });
+    const preds = prophet.predict();
+    preds.yhat.point.forEach((p) => expect(p).toBeCloseTo(0));
+  });
+
   it('can be fit with arrays', () => {
     const prophet = new Prophet({ optimizer });
     prophet.fit({ ds, y });
