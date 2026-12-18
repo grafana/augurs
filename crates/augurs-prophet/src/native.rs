@@ -29,6 +29,14 @@ use crate::optimizer::{
 /// The L-BFGS (the default) and Newton algorithms are implemented, ported
 /// from Stan. If BFGS is requested a warning is logged and L-BFGS is used.
 ///
+/// With a logistic trend and only additive features, L-BFGS doesn't
+/// optimize the seasonality, holiday and regressor coefficients (`beta`)
+/// itself: each evaluation solves for the coefficients that are optimal
+/// given the trend, which is a small linear system. On long series that
+/// needs several times fewer iterations, where Stan often stops at its
+/// iteration limit, but it means L-BFGS takes different steps from Stan's
+/// for these models.
+///
 /// Results match Stan's closely but not exactly. L-BFGS amplifies rounding
 /// differences on Prophet's objective, whose Laplace prior on the changepoints
 /// is not smooth, so even different builds of Stan disagree slightly about
@@ -69,6 +77,19 @@ impl Optimizer for NativeOptimizer {
         data: &Data,
         opts: &OptimizeOpts,
     ) -> Result<OptimizedParams, Error> {
+        optimize(init, data, opts, true)
+    }
+}
+
+/// See [`NativeOptimizer::optimize`]. `beta` is solved for exactly, where
+/// that's possible, only if `solve_beta`.
+fn optimize(
+    init: &InitialParams,
+    data: &Data,
+    opts: &OptimizeOpts,
+    solve_beta: bool,
+) -> Result<OptimizedParams, Error> {
+    {
         if opts.algorithm == Some(Algorithm::Bfgs) {
             tracing::warn!("NativeOptimizer does not implement BFGS; using L-BFGS instead");
         }
@@ -90,11 +111,38 @@ impl Optimizer for NativeOptimizer {
         x0.push(f64::from(init.sigma_obs).ln());
 
         let settings = Settings::new(opts);
-        let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
-        let x = if opts.algorithm == Some(Algorithm::Newton) {
-            newton(&mut func, x0, settings.max_iter)?
+        let newton_ = opts.algorithm == Some(Algorithm::Newton);
+        let (beta_start, n_params) = (DELTA + inputs.n_changepoints, inputs.n_params());
+        let x = if solve_beta && !newton_ && model.solve_beta() {
+            // Optimize the other parameters, with `beta` at its optimum for
+            // each, so the full parameter vector `x` changes with `z`.
+            let not_beta = |i: usize| i < beta_start || i == n_params - 1;
+            let z0 = (0..n_params)
+                .filter(|&i| not_beta(i))
+                .map(|i| x0[i])
+                .collect();
+            let mut x = x0;
+            let mut grad = vec![0.0; n_params];
+            let mut func = |z: &[f64], gz: &mut [f64]| {
+                x[..beta_start].copy_from_slice(&z[..beta_start]);
+                x[n_params - 1] = z[beta_start];
+                let f = model.eval_solving_beta(&mut x, &mut grad)?;
+                gz[..beta_start].copy_from_slice(&grad[..beta_start]);
+                gz[beta_start] = grad[n_params - 1];
+                Some(f)
+            };
+            let z = minimize(&mut func, z0, &settings)?;
+            // Leave `x` at the optimum.
+            func(&z, &mut vec![0.0; z.len()])
+                .ok_or_else(|| Error::static_str("log density is not finite at the optimum"))?;
+            x
         } else {
-            minimize(&mut func, x0, &settings)?
+            let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
+            if newton_ {
+                newton(&mut func, x0, settings.max_iter)?
+            } else {
+                minimize(&mut func, x0, &settings)?
+            }
         };
 
         let model = model.inputs;
@@ -197,6 +245,9 @@ struct Direct {
     xa: Vec<f64>,
     /// Scratch space: `X_sm * beta`, then d(rss / (2 sigma^2))/d(X_sm * beta).
     xm: Vec<f64>,
+    /// `X_sa' X_sa`, row-major `K x K`, if `beta` is solved for: see
+    /// [`Model::solve_beta`].
+    gram: Option<Vec<f64>>,
 }
 
 /// A view of the parameter vector.
@@ -312,6 +363,7 @@ impl<'a> Model<'a> {
                 multiplicative,
                 xa: vec![0.0; n],
                 xm: vec![0.0; n],
+                gram: None,
             })
         };
         Ok(Self { inputs, likelihood })
@@ -331,6 +383,70 @@ impl<'a> Model<'a> {
             Likelihood::Projected(projected) => projected.rss(&x[..inputs.n_theta()], sigma2, grad),
             Likelihood::Direct(direct) => direct.rss(inputs, &p, sigma2, grad),
         };
+        inputs.objective(&p, sigma2, rss, grad)
+    }
+
+    /// Solve for `beta` exactly in [`Model::eval_solving_beta`], if the
+    /// model allows it. Returns whether it does.
+    ///
+    /// With a logistic trend and only additive features, the mean is linear
+    /// in `beta` for a given trend, and the objective is quadratic in it. So
+    /// rather than leaving `beta` to the optimizer, each evaluation can solve
+    /// for the `beta` that minimizes the objective given the other
+    /// parameters, which is a `K x K` linear system. That leaves the
+    /// optimizer fewer parameters, and takes out the strong coupling between
+    /// the trend and the seasonalities, so L-BFGS needs far fewer iterations.
+    /// (A linear trend is linear in every parameter, so
+    /// [`Likelihood::Projected`] already covers that.)
+    fn solve_beta(&mut self) -> bool {
+        let Likelihood::Direct(direct) = &mut self.likelihood else {
+            return false;
+        };
+        if self.inputs.trend_indicator != TrendIndicator::Logistic
+            || !direct.multiplicative.is_empty()
+        {
+            return false;
+        }
+        let kk = self.inputs.n_regressors;
+        let mut gram = vec![0.0; kk * kk];
+        for (a, (j, col_j)) in direct.additive.iter().enumerate() {
+            for (k, col_k) in &direct.additive[a..] {
+                let g = dot_lanes(col_j, col_k);
+                gram[j * kk + k] = g;
+                gram[k * kk + j] = g;
+            }
+        }
+        direct.gram = Some(gram);
+        true
+    }
+
+    /// Like [`Model::eval`], but first sets `beta` in `x` to its optimum given
+    /// the other parameters: see [`Model::solve_beta`], which must have
+    /// returned `true`.
+    ///
+    /// The gradient with respect to the other parameters is then that of
+    /// the objective with `beta` at its optimum: since the objective's
+    /// gradient with respect to `beta` is zero there, the gradient with
+    /// `beta` held fixed is the same. The gradient with respect to `beta`
+    /// is not computed.
+    fn eval_solving_beta(&mut self, x: &mut [f64], grad: &mut [f64]) -> Option<f64> {
+        let Self { inputs, likelihood } = self;
+        let Likelihood::Direct(direct) = likelihood else {
+            unreachable!("solve_beta only allows a direct likelihood");
+        };
+        let sigma2 = (2.0 * x[inputs.n_params() - 1]).exp();
+        grad.fill(0.0);
+        let rss = direct.rss_solving_beta(inputs, x, sigma2, grad);
+        inputs.objective(&inputs.unpack(x), sigma2, rss, grad)
+    }
+}
+
+impl Inputs<'_> {
+    /// The objective at `p`, given the residual sum of squares, adding the
+    /// gradient of the priors and of the likelihood's dependence on `sigma_obs`
+    /// to `grad`.
+    fn objective(&self, p: &Params<'_>, sigma2: f64, rss: f64, grad: &mut [f64]) -> Option<f64> {
+        let inputs = self;
 
         // Priors:
         //   k ~ normal(0, 5); m ~ normal(0, 5); delta ~ double_exponential(0, tau);
@@ -533,13 +649,14 @@ impl Direct {
     /// Compute the residual sum of squares directly, adding
     /// d(rss / (2 sigma^2))/d(theta) to `grad`.
     fn rss(&mut self, inputs: &Inputs<'_>, p: &Params<'_>, sigma2: f64, grad: &mut [f64]) -> f64 {
-        let (t, t_change) = (inputs.t, inputs.t_change);
+        let t = inputs.t;
         let (trend_indicator, n_changepoints) = (inputs.trend_indicator, inputs.n_changepoints);
         let Self {
             additive,
             multiplicative,
             xa,
             xm,
+            ..
         } = self;
         xa.fill(0.0);
         for (k, col) in additive.iter() {
@@ -601,8 +718,103 @@ impl Direct {
         for (k, col) in multiplicative.iter() {
             grad_beta[*k] += dot_lanes(col, xm);
         }
+        inputs.backprop_segments(&seg, &seg_grad, &seg_grad_t, grad);
+        rss
+    }
 
-        // Back-propagate through the per-segment coefficients.
+    /// Set `beta` in `x` to its optimum given the other parameters, then
+    /// compute the residual sum of squares, adding d(rss / (2 sigma^2)) with
+    /// respect to the trend's parameters to `grad`. See
+    /// [`Model::eval_solving_beta`].
+    fn rss_solving_beta(
+        &mut self,
+        inputs: &Inputs<'_>,
+        x: &mut [f64],
+        sigma2: f64,
+        grad: &mut [f64],
+    ) -> f64 {
+        let Self {
+            additive,
+            xa,
+            xm,
+            gram,
+            ..
+        } = self;
+        let gram = gram.as_ref().expect("solve_beta was called");
+        let (n_changepoints, kk) = (inputs.n_changepoints, inputs.n_regressors);
+        let seg = inputs.segments(&inputs.unpack(x));
+
+        // The residuals with `beta = 0` in `xa`, and the derivative of the
+        // trend with respect to its segment's linear predictor in `xm`.
+        for c in 0..=n_changepoints {
+            let range = inputs.segment(c);
+            let (rate, offset) = (seg.rate[c], seg.offset[c]);
+            let (y, t, cap) = (
+                &inputs.y[range.clone()],
+                &inputs.t[range.clone()],
+                &inputs.cap[range.clone()],
+            );
+            let (xa, xm) = (&mut xa[range.clone()], &mut xm[range]);
+            for i in 0..y.len() {
+                let s = inv_logit(rate * (t[i] - offset));
+                xa[i] = y[i] - cap[i] * s;
+                xm[i] = cap[i] * s * (1.0 - s);
+            }
+        }
+
+        // Minimize |resid - X_sa * beta|^2 / (2 sigma^2) + beta' P beta / 2,
+        // where P is the diagonal of the priors' precisions:
+        // (X_sa' X_sa + sigma^2 P) beta = X_sa' resid.
+        let beta = &mut x[DELTA + n_changepoints..DELTA + n_changepoints + kk];
+        beta.fill(0.0);
+        for (k, col) in additive.iter() {
+            beta[*k] = dot_lanes(col, xa);
+        }
+        let mut a = gram.clone();
+        for (k, prec) in inputs.beta_precision.iter().enumerate() {
+            a[k * kk + k] += sigma2 * prec;
+        }
+        cholesky_solve(&mut a, beta);
+        for (k, col) in additive.iter() {
+            axpy(-beta[*k], col, xa);
+        }
+
+        let mut seg_grad = vec![0.0; n_changepoints + 1];
+        let mut seg_grad_t = vec![0.0; n_changepoints + 1];
+        let mut rss = 0.0;
+        let inv_sigma2 = 1.0 / sigma2;
+        for c in 0..=n_changepoints {
+            let range = inputs.segment(c);
+            let t = &inputs.t[range.clone()];
+            let (resid, dtrend) = (&xa[range.clone()], &xm[range]);
+            let (mut sg, mut sgt) = (0.0, 0.0);
+            for i in 0..t.len() {
+                rss += resid[i] * resid[i];
+                let d = -resid[i] * inv_sigma2 * dtrend[i];
+                sg += d;
+                sgt += d * t[i];
+            }
+            seg_grad[c] = sg;
+            seg_grad_t[c] = sgt;
+        }
+        inputs.backprop_segments(&seg, &seg_grad, &seg_grad_t, grad);
+        rss
+    }
+}
+
+impl Inputs<'_> {
+    /// Given the derivatives of the objective with respect to each segment's
+    /// linear predictor (`seg_grad`) and that times `t` (`seg_grad_t`), add
+    /// its derivatives with respect to `k`, `m` and `delta` to `grad`.
+    fn backprop_segments(
+        &self,
+        seg: &Segments,
+        seg_grad: &[f64],
+        seg_grad_t: &[f64],
+        grad: &mut [f64],
+    ) {
+        let (trend_indicator, n_changepoints, t_change) =
+            (self.trend_indicator, self.n_changepoints, self.t_change);
         let (grad_k, rest) = grad
             .split_first_mut()
             .expect("grad has at least 3 elements");
@@ -649,7 +861,6 @@ impl Direct {
                 *grad_m += offset_adj[0];
             }
         }
-        rss
     }
 }
 
@@ -673,6 +884,30 @@ fn dot_lanes(a: &[f64], b: &[f64]) -> f64 {
         sum += a * b;
     }
     sum
+}
+
+/// Solve `a * x = b` for symmetric positive definite `a`, row-major and
+/// `n x n` where `n = b.len()`, by Cholesky decomposition, overwriting `b`
+/// with `x` and `a` with the decomposition.
+fn cholesky_solve(a: &mut [f64], b: &mut [f64]) {
+    let n = b.len();
+    // a = L L', with L in the lower triangle.
+    for j in 0..n {
+        let d = (a[j * n + j] - dot(&a[j * n..j * n + j], &a[j * n..j * n + j])).sqrt();
+        a[j * n + j] = d;
+        for i in j + 1..n {
+            let v = a[i * n + j] - dot(&a[i * n..i * n + j], &a[j * n..j * n + j]);
+            a[i * n + j] = v / d;
+        }
+    }
+    // L y = b, then L' x = y.
+    for i in 0..n {
+        b[i] = (b[i] - dot(&a[i * n..i * n + i], &b[..i])) / a[i * n + i];
+    }
+    for i in (0..n).rev() {
+        let v: f64 = (i + 1..n).map(|l| a[l * n + i] * b[l]).sum();
+        b[i] = (b[i] - v) / a[i * n + i];
+    }
 }
 
 /// `y += alpha * x`.
@@ -1286,6 +1521,66 @@ mod test {
         }
     }
 
+    /// With `beta` solved for, the gradient with respect to the other
+    /// parameters should be that of the objective with `beta` at its optimum.
+    #[test]
+    fn solving_beta_gradient_matches_finite_differences() {
+        for trend in [
+            TrendIndicator::Linear,
+            TrendIndicator::Logistic,
+            TrendIndicator::Flat,
+        ] {
+            for multiplicative in [false, true] {
+                let data = data(trend, multiplicative);
+                let mut model = Model::new(&data, false).unwrap();
+                let solves = model.solve_beta();
+                assert_eq!(solves, trend == TrendIndicator::Logistic && !multiplicative);
+                if !solves {
+                    continue;
+                }
+                let beta = 5..9;
+                let mut f = |x: &[f64], grad: &mut [f64]| {
+                    let mut x = x.to_vec();
+                    model.eval_solving_beta(&mut x, grad).unwrap()
+                };
+                let mut grad = vec![0.0; X.len()];
+                f(&X, &mut grad);
+                let mut scratch = vec![0.0; X.len()];
+                for i in (0..X.len()).filter(|i| !beta.contains(i)) {
+                    let h = 1e-6;
+                    let (mut lo, mut hi) = (X.to_vec(), X.to_vec());
+                    lo[i] -= h;
+                    hi[i] += h;
+                    let fd = (f(&hi, &mut scratch) - f(&lo, &mut scratch)) / (2.0 * h);
+                    assert!(
+                        (fd - grad[i]).abs() <= 1e-5 * fd.abs().max(1.0),
+                        "param {i}: analytic {} vs numeric {fd}",
+                        grad[i],
+                    );
+                }
+
+                // The solved `beta` minimizes the objective given the rest.
+                let mut x = X.to_vec();
+                let solved = model.eval_solving_beta(&mut x, &mut grad).unwrap();
+                assert_ne!(x[beta.clone()], X[beta.clone()]);
+                let mut full_grad = vec![0.0; X.len()];
+                let full = model.eval(&x, &mut full_grad).unwrap();
+                assert!(
+                    (full - solved).abs() <= 1e-12 * full.abs(),
+                    "{full} vs {solved}"
+                );
+                for i in beta.clone() {
+                    assert!(
+                        full_grad[i].abs() < 1e-9,
+                        "d/d beta[{}] = {}",
+                        i - 5,
+                        full_grad[i]
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn objective_matches_stan_model() {
         // Compute the (negative, unnormalized) log density directly from the
@@ -1699,7 +1994,9 @@ mod test_stan {
     }
 
     /// `NativeOptimizer` is a port of Stan's L-BFGS, so from the same
-    /// starting point it should take the same steps as Stan, up to rounding.
+    /// starting point it should take the same steps as Stan, up to rounding,
+    /// when it optimizes `beta` along with the other parameters as Stan does
+    /// (see `Model::solve_beta`).
     ///
     /// Newton isn't compared: its line search relies on catching the
     /// exception Stan throws when a trial step is out of bounds, and
@@ -1754,9 +2051,8 @@ mod test_stan {
                 );
                 prophet.fit(data.clone(), optimize_opts.clone()).unwrap();
                 let (init, stan_data, stan) = call.lock().unwrap().take().unwrap();
-                let native = NativeOptimizer::new()
-                    .optimize(&init, &stan_data, &optimize_opts)
-                    .unwrap();
+                // Stan optimizes `beta` along with everything else.
+                let native = optimize(&init, &stan_data, &optimize_opts, false).unwrap();
                 let max_diff = pack(&stan)
                     .iter()
                     .zip(pack(&native))
