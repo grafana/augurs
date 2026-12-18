@@ -240,8 +240,9 @@ fn optimize_opts(func: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Opt
 type Kwargs<'py> = Vec<(String, Bound<'py, PyAny>)>;
 
 /// Read the sampling options of CmdStanPy's `sample` that augurs supports,
-/// returning the others. `samples` is Prophet's `mcmc_samples`: as in
-/// Prophet, half are warmup and half are draws, in each of 4 chains.
+/// dropping those that only affect how CmdStanPy runs, and returning the
+/// others. `samples` is Prophet's `mcmc_samples`: as in Prophet, half are
+/// warmup and half are draws, in each of 4 chains.
 fn sample_opts<'py>(
     samples: u32,
     kwargs: Option<&Bound<'py, PyDict>>,
@@ -264,6 +265,10 @@ fn sample_opts<'py>(
             "seed" => opts.seed = Some(value.extract()?),
             "adapt_delta" => opts.adapt_delta = Some(value.extract()?),
             "max_treedepth" => opts.max_treedepth = Some(value.extract()?),
+            // Prophet sets `iter_sampling` from `samples`, replacing any given.
+            "iter_sampling" => {}
+            k if CMDSTANPY_ONLY_OPTIONS.contains(&k)
+                || CMDSTANPY_ONLY_SAMPLE_OPTIONS.contains(&k) => {}
             _ => rest.push((key, value)),
         }
     }
@@ -288,8 +293,7 @@ const CMDSTANPY_ONLY_OPTIONS: [&str; 9] = [
 ];
 
 /// CmdStanPy's `sample` options that only affect how it runs or what it
-/// writes, which `ProphetBackend.sampling` ignores along with
-/// `CMDSTANPY_ONLY_OPTIONS`.
+/// writes, which sampling ignores along with `CMDSTANPY_ONLY_OPTIONS`.
 const CMDSTANPY_ONLY_SAMPLE_OPTIONS: [&str; 5] = [
     "parallel_chains",
     "threads_per_chain",
@@ -477,10 +481,6 @@ impl ProphetBackend {
             match key.as_str() {
                 "inits" => inits = Some(value.cast_into::<PyDict>()?),
                 "init" => custom = Some(value),
-                // Prophet sets `iter_sampling` from `samples`, replacing any given.
-                "iter_sampling" => {}
-                k if CMDSTANPY_ONLY_OPTIONS.contains(&k)
-                    || CMDSTANPY_ONLY_SAMPLE_OPTIONS.contains(&k) => {}
                 _ => {
                     return Err(PyTypeError::new_err(format!(
                         "sampling() got an unsupported keyword argument '{key}'"
@@ -841,7 +841,9 @@ impl Prophet {
     ///            and seasonality condition.
     /// :param opts: optimizer options, as for `optimize_prophet`; or with
     ///              `mcmc_samples`, sampling options, as in Prophet: `chains`,
-    ///              `iter_warmup`, `seed`, `adapt_delta` and `max_treedepth`.
+    ///              `iter_warmup`, `seed`, `adapt_delta` and `max_treedepth`;
+    ///              CmdStanPy's run options, such as `show_progress`, are
+    ///              ignored.
     /// :return: the model.
     /// :raises RuntimeError: if the optimization or sampling fails.
     #[pyo3(signature = (df, **opts))]

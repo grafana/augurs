@@ -42,6 +42,10 @@ def test_mcmc_options():
     np.testing.assert_array_equal(a["yhat"], b["yhat"])
     with pytest.raises(TypeError, match="algorithm"):
         Prophet(mcmc_samples=100).fit(df, algorithm="Newton")
+    # CmdStanPy's run options are ignored, as by ProphetBackend.sampling.
+    Prophet(mcmc_samples=20, uncertainty_samples=0).fit(df, show_progress=False, iter_sampling=5)
+    with pytest.raises(RuntimeError, match="samples"):
+        Prophet(mcmc_samples=1).fit(df)
 
 
 def test_mcmc_round_trip():
