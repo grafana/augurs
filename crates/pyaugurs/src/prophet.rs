@@ -214,7 +214,11 @@ impl Prophet {
                 }
                 "changepoints" => o.changepoints = Some(timestamps(&value)?),
                 "n_changepoints" => o.n_changepoints = Some(value.extract()?),
-                "changepoint_range" => o.changepoint_range = Some(positive(value.extract()?)?),
+                // As in Python prophet, a range of 0 leaves no room for changepoints.
+                "changepoint_range" => match value.extract()? {
+                    0.0 => o.n_changepoints = Some(0),
+                    range => o.changepoint_range = Some(positive(range)?),
+                },
                 "yearly_seasonality" => o.yearly_seasonality = Some(seasonality_option(&value)?),
                 "weekly_seasonality" => o.weekly_seasonality = Some(seasonality_option(&value)?),
                 "daily_seasonality" => o.daily_seasonality = Some(seasonality_option(&value)?),

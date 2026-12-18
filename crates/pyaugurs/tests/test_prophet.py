@@ -252,8 +252,11 @@ class TestProphet:
     def test_changepoint_range(self):
         with pytest.raises(ValueError, match="changepoint range"):
             Prophet(changepoint_range=1.5).fit(daily_df())
-        # Too small to leave room for any changepoints, so it fits without them.
-        Prophet(changepoint_range=0.001, uncertainty_samples=0).fit(daily_df())
+        # Too small to leave room for any changepoints, so these fit without them.
+        flat = Prophet(n_changepoints=0, uncertainty_samples=0).fit(daily_df()).predict()
+        for changepoint_range in [0, 0.001]:
+            model = Prophet(changepoint_range=changepoint_range, uncertainty_samples=0)
+            np.testing.assert_array_equal(model.fit(daily_df()).predict()["yhat"], flat["yhat"])
 
     def test_fit_once(self):
         df = daily_df()
