@@ -51,7 +51,8 @@ has several implementations.
 Prophet model never changes, it computes the model's log density and gradient
 directly rather than using Stan's automatic differentiation, then optimizes it
 with a port of Stan's L-BFGS implementation, using the same line search,
-default settings and convergence criteria.
+default settings and convergence criteria. Stan's Newton optimizer is ported
+too, for `Algorithm::Newton`.
 
 It finds essentially the same optimum as Stan (see its docs for how closely
 they agree), works on every target including WebAssembly, and fits models

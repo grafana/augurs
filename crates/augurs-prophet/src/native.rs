@@ -7,7 +7,8 @@
 //! differentiation this module evaluates the model's log density and its
 //! gradient directly, then maximizes it using a port of Stan's L-BFGS
 //! implementation: the same line search, default settings and convergence
-//! criteria.
+//! criteria. Stan's Newton optimizer, which Python Prophet uses for short
+//! series, is ported too.
 //!
 //! As in Stan, `sigma_obs` is optimized on the log scale, and the Jacobian
 //! adjustment for that transform is only included if [`OptimizeOpts::jacobian`]
@@ -25,8 +26,8 @@ use crate::optimizer::{
 /// (including WebAssembly), and is much smaller and faster than the
 /// Stan-based optimizers, while finding essentially the same optimum.
 ///
-/// Only the L-BFGS algorithm is implemented; if a different
-/// [`Algorithm`] is requested a warning is logged and L-BFGS is used.
+/// The L-BFGS (the default) and Newton algorithms are implemented, ported
+/// from Stan. If BFGS is requested a warning is logged and L-BFGS is used.
 ///
 /// Results match Stan's closely but not exactly. L-BFGS amplifies rounding
 /// differences on Prophet's objective, whose Laplace prior on the changepoints
@@ -68,11 +69,8 @@ impl Optimizer for NativeOptimizer {
         data: &Data,
         opts: &OptimizeOpts,
     ) -> Result<OptimizedParams, Error> {
-        if let Some(algorithm @ (Algorithm::Newton | Algorithm::Bfgs)) = opts.algorithm {
-            tracing::warn!(
-                %algorithm,
-                "NativeOptimizer only implements L-BFGS; ignoring requested algorithm"
-            );
+        if opts.algorithm == Some(Algorithm::Bfgs) {
+            tracing::warn!("NativeOptimizer does not implement BFGS; using L-BFGS instead");
         }
         let mut model = Model::new(data, opts.jacobian.unwrap_or(false))?;
         let inputs = &model.inputs;
@@ -91,11 +89,13 @@ impl Optimizer for NativeOptimizer {
         x0.extend_from_slice(&init.beta);
         x0.push(f64::from(init.sigma_obs).ln());
 
-        let x = minimize(
-            &mut |x: &[f64], g: &mut [f64]| model.eval(x, g),
-            x0,
-            &Settings::new(opts),
-        )?;
+        let settings = Settings::new(opts);
+        let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
+        let x = if opts.algorithm == Some(Algorithm::Newton) {
+            newton(&mut func, x0, settings.max_iter)?
+        } else {
+            minimize(&mut func, x0, &settings)?
+        };
 
         let model = model.inputs;
         let p = model.unpack(&x);
@@ -1094,6 +1094,96 @@ where
     }
 }
 
+// ---------------------------------------------------------------------------
+// Newton's method, ported from Stan's `stan/services/optimize/newton.hpp`,
+// `stan/optimization/newton.hpp` and `stan/model/grad_hess_log_prob.hpp`.
+// ---------------------------------------------------------------------------
+
+/// Minimize `func` from `x0` using Stan's Newton optimizer, taking at most
+/// `max_iter` steps.
+///
+/// Like Stan, this stops when an iteration improves the objective by at most
+/// `1e-8` (or not at all), and doesn't treat that as an error.
+fn newton<F>(func: &mut F, mut x: Vec<f64>, max_iter: usize) -> Result<Vec<f64>, Error>
+where
+    F: FnMut(&[f64], &mut [f64]) -> Option<f64>,
+{
+    let n = x.len();
+    let mut g = vec![0.0; n];
+    let mut f = func(&x, &mut g).ok_or_else(|| {
+        Error::static_str("log density or its gradient is not finite at the initial parameters")
+    })?;
+    let mut hessian = vec![0.0; n * n];
+    let mut g_perturbed = vec![0.0; n];
+    let mut x_new = vec![0.0; n];
+    for iter in 0..max_iter {
+        // `grad_hess_log_prob`: the Hessian from finite differences of the gradient.
+        // Stan multiplies the finite difference coefficients by `epsilon / 2` where
+        // it should divide by `epsilon` (and halve to symmetrize), so its Hessian
+        // is scaled down by `epsilon^2`. That only rescales the Newton step, which
+        // the line search below then shrinks back, but we keep it to take the
+        // same steps.
+        const EPSILON: f64 = 1e-3;
+        const PERTURBATIONS: [f64; 4] = [-2.0 * EPSILON, -EPSILON, EPSILON, 2.0 * EPSILON];
+        const COEFFICIENTS: [f64; 4] = [1.0 / 12.0, -2.0 / 3.0, 2.0 / 3.0, -1.0 / 12.0];
+        hessian.fill(0.0);
+        x_new.copy_from_slice(&x);
+        for d in 0..n {
+            for (perturbation, coefficient) in PERTURBATIONS.iter().zip(COEFFICIENTS) {
+                x_new[d] = x[d] + perturbation;
+                func(&x_new, &mut g_perturbed).ok_or_else(|| {
+                    Error::static_str("log density is not finite while estimating the Hessian")
+                })?;
+                let weight = 0.5 * EPSILON * coefficient;
+                for (dd, g) in g_perturbed.iter().enumerate() {
+                    hessian[d * n + dd] += weight * g;
+                    hessian[dd * n + d] += weight * g;
+                }
+            }
+            x_new[d] = x[d];
+        }
+
+        // `make_negative_definite_and_solve`: the Newton direction, using the
+        // absolute values of the Hessian's eigenvalues so it always descends.
+        let eigen =
+            nalgebra::SymmetricEigen::new(nalgebra::DMatrix::from_row_slice(n, n, &hessian));
+        let projections = eigen
+            .eigenvectors
+            .tr_mul(&nalgebra::DVector::from_column_slice(&g));
+        let projections = projections.zip_map(&eigen.eigenvalues, |p, l| p / l.abs());
+        let direction = &eigen.eigenvectors * projections;
+
+        // `newton_step`: halve the step until it doesn't make the objective worse.
+        let f_prev = f;
+        let mut step_size = 1.0;
+        loop {
+            if step_size < 1e-50 {
+                // No step helped, so this iteration doesn't move.
+                break;
+            }
+            for ((x_new, x), d) in x_new.iter_mut().zip(&x).zip(direction.iter()) {
+                *x_new = x - step_size * d;
+            }
+            match func(&x_new, &mut g_perturbed) {
+                Some(f_new) if f_new <= f => {
+                    std::mem::swap(&mut x, &mut x_new);
+                    f = f_new;
+                    g.copy_from_slice(&g_perturbed);
+                    break;
+                }
+                _ => step_size *= 0.5,
+            }
+        }
+        // Stan's first comparison is with the log density including constants,
+        // which never matches, so it always takes at least two iterations.
+        if iter > 0 && (f - f_prev).abs() <= 1e-8 {
+            tracing::debug!(iterations = iter + 1, log_prob = -f, "Newton converged");
+            break;
+        }
+    }
+    Ok(x)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1256,6 +1346,41 @@ mod test {
         );
     }
 
+    /// Newton should reach an optimum about as good as L-BFGS's.
+    /// (It's sometimes better, as L-BFGS can stop early on these small
+    /// problems, and sometimes slightly worse, as Newton can stall with
+    /// changepoint deltas close to the kink of their Laplace prior.)
+    #[test]
+    fn newton_matches_lbfgs() {
+        for trend in [
+            TrendIndicator::Linear,
+            TrendIndicator::Logistic,
+            TrendIndicator::Flat,
+        ] {
+            for multiplicative in [false, true] {
+                let data = data(trend, multiplicative);
+                let mut model = Model::new(&data, false).unwrap();
+                let mut f = |x: &[f64], g: &mut [f64]| model.eval(x, g);
+                // Prophet's initial values: zero apart from the trend
+                // (where `k = 0` would divide by zero in the logistic trend).
+                let mut x0 = vec![0.0; X.len()];
+                x0[0] = 0.5;
+                let lbfgs = minimize(&mut f, x0.clone(), &Settings::new(&Default::default()));
+                let newton = newton(&mut f, x0, 2000).unwrap();
+                let mut g = vec![0.0; X.len()];
+                let (f_lbfgs, f_newton) = (
+                    f(&lbfgs.unwrap(), &mut g).unwrap(),
+                    f(&newton, &mut g).unwrap(),
+                );
+                assert!(
+                    f_newton <= f_lbfgs + 1e-4 * f_lbfgs.abs(),
+                    "{trend:?}, multiplicative={multiplicative}: \
+                     L-BFGS reached {f_lbfgs} but Newton {f_newton}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn rejects_bad_initial_point() {
         let mut f = |_: &[f64], _: &mut [f64]| None;
@@ -1396,6 +1521,102 @@ mod test {
         ];
     }
 
+    /// Forecasts made by Python Prophet 1.5.0 for days 61 to 65 of
+    /// `daily_univariate_ts.csv`, after fitting to the first 60 days,
+    /// which Prophet does with Newton's method.
+    mod python_newton {
+        pub(super) const LINEAR: &[f64] = &[
+            20.0883620024919,
+            19.835671275321843,
+            19.754883687136946,
+            20.098268390404918,
+            19.011644236168802,
+        ];
+        pub(super) const MULTIPLICATIVE: &[f64] = &[
+            19.01034132538975,
+            18.90614190315067,
+            18.71883724381814,
+            18.489615806156635,
+            17.5623429201887,
+        ];
+        pub(super) const LOGISTIC: &[f64] = &[
+            16.58438810373015,
+            15.832615416336417,
+            15.24040738516414,
+            15.03497499271537,
+            12.129859504150389,
+        ];
+        pub(super) const FLAT: &[f64] = &[
+            28.313214668262404,
+            28.10168948536016,
+            28.300714626275592,
+            28.995273068258733,
+            28.16821513039011,
+        ];
+    }
+
+    /// Fits each kind of model to `train` and checks it forecasts `test`
+    /// like Python Prophet, to within `tolerance` of the data's range.
+    fn assert_matches_python(
+        train: crate::TrainingData,
+        test: crate::TrainingData,
+        optimize_opts: OptimizeOpts,
+        [linear, multiplicative, logistic, flat]: [&[f64]; 4],
+        tolerance: f64,
+    ) {
+        use crate::{FeatureMode, GrowthType, PredictionData, Prophet, ProphetOptions};
+        let cases = [
+            ("linear", ProphetOptions::default(), linear),
+            (
+                "multiplicative",
+                ProphetOptions {
+                    seasonality_mode: FeatureMode::Multiplicative,
+                    ..Default::default()
+                },
+                multiplicative,
+            ),
+            (
+                "logistic",
+                ProphetOptions {
+                    growth: GrowthType::Logistic,
+                    ..Default::default()
+                },
+                logistic,
+            ),
+            (
+                "flat",
+                ProphetOptions {
+                    growth: GrowthType::Flat,
+                    ..Default::default()
+                },
+                flat,
+            ),
+        ];
+        let range = train.y.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - train.y.iter().copied().fold(f64::INFINITY, f64::min);
+        for (name, opts, expected) in cases {
+            let mut train = train.clone();
+            let mut predict = PredictionData::new(test.ds.clone());
+            if opts.growth == GrowthType::Logistic {
+                let n = train.len();
+                train = train.with_cap(vec![80.0; n]).unwrap();
+                predict = predict.with_cap(vec![80.0; test.len()]).unwrap();
+            }
+            let mut prophet = Prophet::new(opts, NativeOptimizer::new());
+            prophet.fit(train, optimize_opts.clone()).unwrap();
+            let actual = prophet.predict(predict).unwrap().yhat.point;
+            let max_diff = actual
+                .iter()
+                .zip(expected)
+                .map(|(a, e)| (a - e).abs())
+                .fold(0.0, f64::max);
+            assert!(
+                max_diff < tolerance * range,
+                "{name}: forecasts differ from Python Prophet by up to {max_diff}"
+            );
+        }
+    }
+
     /// The fitted model should forecast like Python Prophet.
     ///
     /// L-BFGS on Prophet's objective is sensitive to rounding (see
@@ -1404,61 +1625,38 @@ mod test {
     /// about 1.2% of the data's range on these cases.
     #[test]
     fn matches_python_prophet() {
-        use crate::{
-            testdata::{daily_univariate_ts, train_test_splitn},
-            FeatureMode, GrowthType, PredictionData, Prophet, ProphetOptions,
-        };
-        let cases = [
-            ("linear", ProphetOptions::default(), python::LINEAR),
-            (
-                "multiplicative",
-                ProphetOptions {
-                    seasonality_mode: FeatureMode::Multiplicative,
-                    ..Default::default()
-                },
-                python::MULTIPLICATIVE,
-            ),
-            (
-                "logistic",
-                ProphetOptions {
-                    growth: GrowthType::Logistic,
-                    ..Default::default()
-                },
-                python::LOGISTIC,
-            ),
-            (
-                "flat",
-                ProphetOptions {
-                    growth: GrowthType::Flat,
-                    ..Default::default()
-                },
-                python::FLAT,
-            ),
+        use crate::testdata::{daily_univariate_ts, train_test_splitn};
+        let (train, test) = train_test_splitn(daily_univariate_ts(), 30);
+        let expected = [
+            python::LINEAR,
+            python::MULTIPLICATIVE,
+            python::LOGISTIC,
+            python::FLAT,
         ];
+        assert_matches_python(train, test, Default::default(), expected, 0.01);
+    }
+
+    /// With Newton's method, as Python Prophet uses for fewer than 100 points.
+    ///
+    /// Its steps match Stan's to about 1e-9 for at least the first 10
+    /// iterations, from Prophet's inputs for these cases, but like L-BFGS
+    /// its final estimates only agree approximately.
+    #[test]
+    fn matches_python_prophet_newton() {
+        use crate::testdata::daily_univariate_ts;
         let data = daily_univariate_ts();
-        let range = data.y.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-            - data.y.iter().copied().fold(f64::INFINITY, f64::min);
-        for (name, opts, expected) in cases {
-            let (mut train, test) = train_test_splitn(data.clone(), 30);
-            let mut predict = PredictionData::new(test.ds.clone());
-            if opts.growth == GrowthType::Logistic {
-                let n = train.len();
-                train = train.with_cap(vec![80.0; n]).unwrap();
-                predict = predict.with_cap(vec![80.0; test.len()]).unwrap();
-            }
-            let mut prophet = Prophet::new(opts, NativeOptimizer::new());
-            prophet.fit(train, Default::default()).unwrap();
-            let actual = prophet.predict(predict).unwrap().yhat.point;
-            let max_diff = actual
-                .iter()
-                .zip(expected)
-                .map(|(a, e)| (a - e).abs())
-                .fold(0.0, f64::max);
-            assert!(
-                max_diff < 0.01 * range,
-                "{name}: forecasts differ from Python Prophet by up to {max_diff}"
-            );
-        }
+        let (train, test) = (data.clone().head(60), data.head(65).tail(5));
+        let opts = OptimizeOpts {
+            algorithm: Some(Algorithm::Newton),
+            ..Default::default()
+        };
+        let expected = [
+            python_newton::LINEAR,
+            python_newton::MULTIPLICATIVE,
+            python_newton::LOGISTIC,
+            python_newton::FLAT,
+        ];
+        assert_matches_python(train, test, opts, expected, 0.01);
     }
 }
 
@@ -1502,6 +1700,10 @@ mod test_stan {
 
     /// `NativeOptimizer` is a port of Stan's L-BFGS, so from the same
     /// starting point it should take the same steps as Stan, up to rounding.
+    ///
+    /// Newton isn't compared: its line search relies on catching the
+    /// exception Stan throws when a trial step is out of bounds, and
+    /// prophet-wasmstan is built without exception support, so it aborts.
     ///
     /// Rounding differences grow quickly (by about 1e-9 after 40 iterations,
     /// and 1e-3 after 80), because each step depends on the signs of many

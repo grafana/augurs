@@ -31,6 +31,8 @@ anyhow.workspace = true
 augurs-core.workspace = true
 bytemuck = { workspace = true, features = ["derive"], optional = true }
 itertools.workspace = true
+# Already a dependency of statrs.
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 rand.workspace = true
 statrs.workspace = true
 serde = { workspace = true, optional = true, features = ["derive"] }
