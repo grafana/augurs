@@ -2286,6 +2286,14 @@ mod test {
         let range = train.y.iter().copied().fold(f64::NEG_INFINITY, f64::max)
             - train.y.iter().copied().fold(f64::INFINITY, f64::min);
         for (name, opts, expected) in cases {
+            // Logistic fits are far more sensitive to rounding: scaling the
+            // features by 1 + 1e-14 moves the daily logistic forecasts
+            // anywhere from 0.1% to 1.3% of the range away from Python's.
+            let tolerance = if opts.growth == GrowthType::Logistic {
+                2.0 * tolerance
+            } else {
+                tolerance
+            };
             let mut train = train.clone();
             let mut predict = PredictionData::new(test.ds.clone());
             if opts.growth == GrowthType::Logistic {
