@@ -127,9 +127,9 @@ impl Optimizer for NativeOptimizer {
             )));
         }
         let (chains, max_depth) = (opts.chains.unwrap_or(4), opts.max_treedepth.unwrap_or(10));
-        if chains == 0 || max_depth == 0 {
+        if chains == 0 || max_depth == 0 || opts.samples == Some(0) {
             return Err(Error::static_str(
-                "chains and max_treedepth must be positive",
+                "chains, samples and max_treedepth must be positive",
             ));
         }
         let settings = nuts::Settings {
