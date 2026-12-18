@@ -53,8 +53,10 @@ directly rather than using Stan's automatic differentiation, then optimizes it
 with a port of Stan's L-BFGS implementation, using the same line search,
 default settings and convergence criteria.
 
-It finds the same optimum as Stan, works on every target including WebAssembly,
-and fits models roughly 10-100x faster than the Stan-based optimizers below.
+It finds essentially the same optimum as Stan (see its docs for how closely
+they agree), works on every target including WebAssembly, and fits models
+roughly 10-100x faster than the Stan-based optimizers below (see the
+`prophet-optimizers` benchmark).
 
 ### `wasmstan` (deprecated)
 
@@ -64,8 +66,8 @@ The component is built from the
 [`components/cpp/prophet-wasmstan`][repo-dir] directory of the `augurs`
 repository.
 
-This is deprecated in favour of `NativeOptimizer` and will be removed in a
-future release.
+This is deprecated in favour of `NativeOptimizer`, and will be removed once
+`NativeOptimizer` supports sampling.
 
 ### `cmdstan` (deprecated)
 
@@ -74,8 +76,8 @@ Prophet Stan model binary, passing data to and from it over the filesystem.
 This mimics the approach taken by the Python library. See the `cmdstan`
 module for details on how to obtain the model binary.
 
-This is deprecated in favour of `NativeOptimizer` and will be removed in a
-future release.
+This is deprecated in favour of `NativeOptimizer`, and will be removed once
+`NativeOptimizer` supports sampling.
 
 ## Credits
 

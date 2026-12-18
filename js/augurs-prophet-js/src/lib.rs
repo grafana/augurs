@@ -23,12 +23,12 @@ const OPTIMIZER_FUNCTION: &'static str = r#"
  * of the Prophet Stan model parameters.
  *
  * You don't need to provide one: by default Prophet uses a built-in
- * optimizer which finds the same estimate as Stan, the optimizer used by the
- * R and Python libraries, much more quickly.
+ * optimizer which finds essentially the same estimate as Stan, the optimizer
+ * used by the R and Python libraries, much more quickly.
  *
  * The `@bsull/augurs-prophet-wasmstan` package provides an `optimizer` which
- * runs Stan compiled to WebAssembly instead, but it is deprecated and will be
- * removed in a future release.
+ * runs Stan compiled to WebAssembly instead, but it is deprecated, and will be
+ * removed once the built-in optimizer supports sampling.
  *
  * @param init - The initial parameters for the optimization.
  * @param data - JSON representation of the data for the optimization.
@@ -1093,7 +1093,7 @@ pub struct Options {
     /// Optimizer, used to find the maximum likelihood estimate of the
     /// Prophet Stan model parameters.
     ///
-    /// Defaults to a built-in optimizer, which finds the same estimate as Stan.
+    /// Defaults to a built-in optimizer, which finds essentially the same estimate as Stan.
     /// See the documentation for `ProphetOptimizer` for more details.
     #[serde(default, with = "serde_wasm_bindgen::preserve")]
     #[tsify(type = "ProphetOptimizer", optional)]

@@ -1,6 +1,6 @@
 //! A pure Rust optimizer for the Prophet model.
 //!
-//! [`NativeOptimizer`] finds the same point estimate as running Stan's
+//! [`NativeOptimizer`] finds essentially the same point estimate as running Stan's
 //! `optimize` method on the Prophet Stan model, without needing Stan.
 //!
 //! The Prophet model never changes, so rather than relying on Stan's automatic
@@ -23,7 +23,7 @@ use crate::optimizer::{
 ///
 /// This has no dependencies beyond this crate, works on every target
 /// (including WebAssembly), and is much smaller and faster than the
-/// Stan-based optimizers, while finding the same optimum.
+/// Stan-based optimizers, while finding essentially the same optimum.
 ///
 /// Only the L-BFGS algorithm is implemented; if a different
 /// [`Algorithm`] is requested a warning is logged and L-BFGS is used.

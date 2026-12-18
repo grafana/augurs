@@ -9,8 +9,8 @@
 //! # Deprecated
 //!
 //! This optimizer is deprecated in favour of [`NativeOptimizer`](crate::NativeOptimizer),
-//! which finds the same optimum much more quickly without needing Stan.
-//! It will be removed in a future release.
+//! which finds essentially the same optimum much more quickly without needing Stan.
+//! It will be removed once `NativeOptimizer` supports sampling.
 //!
 //! # Usage
 //!
