@@ -884,10 +884,14 @@ impl<O> Prophet<O> {
             }
             changepoints.clone()
         } else {
-            let hist_size = (ds.len() as f64 * *self.opts.changepoint_range).floor() as usize;
+            let changepoint_range = *self.opts.changepoint_range;
+            if changepoint_range > 1.0 {
+                return Err(Error::InvalidChangepointRange(changepoint_range));
+            }
+            let hist_size = (ds.len() as f64 * changepoint_range).floor() as usize;
             let mut n_changepoints = self.opts.n_changepoints as usize;
             if n_changepoints + 1 > hist_size {
-                n_changepoints = hist_size - 1;
+                n_changepoints = hist_size.saturating_sub(1);
             }
             if n_changepoints > 0 {
                 // Place changepoints evenly through the first `changepoint_range` percent of the history.

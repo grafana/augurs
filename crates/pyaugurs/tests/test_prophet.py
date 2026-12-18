@@ -243,6 +243,26 @@ class TestProphet:
         with pytest.raises(ValueError, match="timestamps"):
             Prophet().fit({"ds": np.linspace(0, 1, 10), "y": np.ones(10)})
 
+    def test_missing_timestamps(self):
+        df = daily_df(10)
+        df["ds"][3] = np.datetime64("NaT", "s")
+        with pytest.raises(ValueError, match="NaT"):
+            Prophet().fit(df)
+
+    def test_changepoint_range(self):
+        with pytest.raises(ValueError, match="changepoint range"):
+            Prophet(changepoint_range=1.5).fit(daily_df())
+        # Too small to leave room for any changepoints, so it fits without them.
+        Prophet(changepoint_range=0.001, uncertainty_samples=0).fit(daily_df())
+
+    def test_fit_once(self):
+        df = daily_df()
+        model = Prophet(weekly_seasonality=3, uncertainty_samples=0).fit(df)
+        with pytest.raises(RuntimeError, match="only be fit once"):
+            model.fit(df)
+        with pytest.raises(RuntimeError, match="only be fit once"):
+            Prophet.from_json(model.to_json()).fit(df)
+
     def test_invalid_json(self):
         with pytest.raises(ValueError, match="invalid Prophet model JSON"):
             Prophet.from_json("{}")

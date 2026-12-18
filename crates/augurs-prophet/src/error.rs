@@ -71,6 +71,11 @@ pub enum Error {
     /// of the range of the training data.
     #[error("Changepoints must fall within training data")]
     ChangepointsOutOfRange,
+    /// The changepoint range was greater than 1.
+    ///
+    /// It is the proportion of the history in which changepoints are placed.
+    #[error("Invalid changepoint range: {0}; must be greater than 0.0 and at most 1.0")]
+    InvalidChangepointRange(f64),
     /// The Prophet model has not yet been fit.
     ///
     /// Fit the model first using [`Prophet::fit`](crate::Prophet::fit).

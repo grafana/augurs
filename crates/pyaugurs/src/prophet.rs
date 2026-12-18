@@ -185,6 +185,9 @@ fn optimize_opts(func: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Opt
 #[pyclass(module = "augurs")]
 pub struct Prophet {
     inner: augurs_prophet::Prophet<NativeOptimizer>,
+    /// Whether `fit` has been called, even if it failed: fitting adds the
+    /// automatic seasonalities to the model, so it can only be done once.
+    fit_called: bool,
 }
 
 #[pymethods]
@@ -247,6 +250,7 @@ impl Prophet {
         }
         Ok(Self {
             inner: augurs_prophet::Prophet::new(o.into(), NativeOptimizer::new()),
+            fit_called: false,
         })
     }
 
@@ -349,6 +353,11 @@ impl Prophet {
         df: &Bound<'py, PyAny>,
         opts: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<PyRefMut<'py, Self>> {
+        if slf.fit_called || slf.inner.is_fitted() {
+            return Err(PyRuntimeError::new_err(
+                "a Prophet model can only be fit once; create a new one",
+            ));
+        }
         let opts = optimize_opts("fit", opts)?;
         let mut data = TrainingData::new(timestamps(&df.get_item("ds")?)?, column(df, "y")?)
             .map_err(prophet_error)?;
@@ -363,6 +372,7 @@ impl Prophet {
             .with_regressors(regressors)
             .and_then(|d| d.with_seasonality_conditions(conditions))
             .map_err(prophet_error)?;
+        slf.fit_called = true;
         let py = slf.py();
         let inner = &mut slf.inner;
         py.detach(|| inner.fit(data, opts)).map_err(prophet_error)?;
@@ -454,7 +464,10 @@ impl Prophet {
     #[staticmethod]
     fn from_json(json: &str) -> PyResult<Self> {
         serde_json::from_str(json)
-            .map(|inner| Self { inner })
+            .map(|inner| Self {
+                inner,
+                fit_called: false,
+            })
             .map_err(|e| PyValueError::new_err(format!("invalid Prophet model JSON: {e}")))
     }
 }
@@ -503,6 +516,10 @@ fn timestamps(values: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
         .call_method1("asarray", (values,))?;
     match array.getattr("dtype")?.getattr("kind")?.extract::<String>()?.as_str() {
         "M" => {
+            let numpy = values.py().import("numpy")?;
+            if numpy.call_method1("isnat", (&array,))?.call_method0("any")?.extract()? {
+                return Err(PyValueError::new_err("found a missing (NaT) timestamp"));
+            }
             array = array
                 .call_method1("astype", ("datetime64[s]",))?
                 .call_method1("astype", ("int64",))?
