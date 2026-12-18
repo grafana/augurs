@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from augurs import optimize_prophet
+from augurs import Prophet, optimize_prophet
 
 
 def stan_inputs(n=200, noise=0.05):
@@ -107,3 +107,152 @@ class TestOptimizeProphet:
         data["trend_indicator"] = 3
         with pytest.raises(ValueError, match="trend_indicator"):
             optimize_prophet(init, data)
+
+
+def daily_df(n=400):
+    """A daily series with a trend, weekly seasonality and noise."""
+    rng = np.random.default_rng(0)
+    ds = np.datetime64("2024-01-01", "s") + np.arange(n) * np.timedelta64(1, "D")
+    t = np.arange(n)
+    y = 10 + 0.01 * t + 2 * np.sin(2 * np.pi * t / 7) + rng.normal(scale=0.1, size=n)
+    return {"ds": ds, "y": y}
+
+
+class TestProphet:
+    def test_fit_predict(self):
+        df = daily_df()
+        model = Prophet(uncertainty_samples=200).fit(df)
+        pred = model.predict({"ds": df["ds"]})
+        assert set(pred) == {"ds", "yhat", "yhat_lower", "yhat_upper", "trend", "trend_lower", "trend_upper"}
+        assert pred["ds"].dtype == np.dtype("datetime64[s]")
+        np.testing.assert_array_equal(pred["ds"], df["ds"])
+        assert np.abs(pred["yhat"] - df["y"]).mean() < 0.15
+        assert (pred["yhat_lower"] <= pred["yhat"]).all()
+        assert (pred["yhat"] <= pred["yhat_upper"]).all()
+
+    def test_predict_defaults_to_history(self):
+        df = daily_df()
+        model = Prophet(uncertainty_samples=0).fit(df)
+        np.testing.assert_array_equal(model.predict()["yhat"], model.predict({"ds": df["ds"]})["yhat"])
+
+    def test_integer_timestamps(self):
+        df = daily_df()
+        seconds = {"ds": df["ds"].astype("int64"), "y": df["y"]}
+        a = Prophet(uncertainty_samples=0).fit(df).predict({"ds": df["ds"]})
+        b = Prophet(uncertainty_samples=0).fit(seconds).predict({"ds": seconds["ds"]})
+        np.testing.assert_array_equal(a["yhat"], b["yhat"])
+
+    def test_no_uncertainty(self):
+        pred = Prophet(uncertainty_samples=0).fit(daily_df()).predict()
+        assert set(pred) == {"ds", "yhat", "trend"}
+
+    def test_regressors_and_conditions(self):
+        df = daily_df()
+        days = np.arange(len(df["y"]))
+        df["x"] = np.sin(days / 3)
+        df["weekend"] = days % 7 >= 5
+        df["y"] = df["y"] + 3 * df["x"]
+        model = Prophet(uncertainty_samples=0)
+        model.add_regressor("x").add_seasonality("weekend_daily", 1, 3, condition_name="weekend")
+        model.fit(df)
+        pred = model.predict({"ds": df["ds"], "x": df["x"], "weekend": df["weekend"]})
+        assert np.abs(pred["yhat"] - df["y"]).mean() < 0.15
+        with pytest.raises(KeyError):
+            model.predict({"ds": df["ds"], "weekend": df["weekend"]})
+
+    def test_logistic_needs_cap(self):
+        df = daily_df()
+        with pytest.raises(ValueError):
+            Prophet(growth="logistic").fit(df)
+        df["cap"] = np.full(len(df["y"]), 20.0)
+        model = Prophet(growth="logistic", uncertainty_samples=0).fit(df, init_alpha=1e-6)
+        pred = model.predict({"ds": df["ds"], "cap": df["cap"]})
+        assert (pred["yhat"] < 20).all()
+
+    def test_json_round_trip(self):
+        df = daily_df()
+        model = Prophet(uncertainty_samples=0).add_seasonality("monthly", 30.5, 5)
+        model.add_regressor("x")
+        df["x"] = np.cos(np.arange(len(df["y"])) / 5)
+        model.fit(df)
+        future = {"ds": df["ds"], "x": df["x"]}
+        expected = model.predict(future)["yhat"]
+
+        restored = Prophet.from_json(model.to_json())
+        np.testing.assert_allclose(restored.predict(future)["yhat"], expected, rtol=1e-12)
+        np.testing.assert_allclose(restored.predict()["yhat"], expected, rtol=1e-12)
+
+        small = model.to_json(include_history=False)
+        assert len(small) < 5000
+        restored = Prophet.from_json(small)
+        np.testing.assert_allclose(restored.predict(future)["yhat"], expected, rtol=1e-12)
+        with pytest.raises(RuntimeError, match="history"):
+            restored.predict()
+
+    def test_unfitted(self):
+        with pytest.raises(RuntimeError, match="not been fit"):
+            Prophet().predict({"ds": daily_df()["ds"]})
+        restored = Prophet.from_json(Prophet(growth="flat").to_json())
+        with pytest.raises(RuntimeError, match="not been fit"):
+            restored.predict({"ds": daily_df()["ds"]})
+
+    def test_options_default_when_none(self):
+        df = daily_df()
+        a = Prophet(uncertainty_samples=0, growth=None, weekly_seasonality=None).fit(df).predict()
+        b = Prophet(uncertainty_samples=0).fit(df).predict()
+        np.testing.assert_array_equal(a["yhat"], b["yhat"])
+
+    def test_seasonality_options(self):
+        df = daily_df()
+        for value in ["auto", True, False, 0, 3]:
+            Prophet(weekly_seasonality=value, uncertainty_samples=0).fit(df)
+        off = Prophet(weekly_seasonality=0, uncertainty_samples=0).fit(df).predict()
+        on = Prophet(weekly_seasonality=3, uncertainty_samples=0).fit(df).predict()
+        assert np.abs(off["yhat"] - df["y"]).mean() > np.abs(on["yhat"] - df["y"]).mean()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"growth": "exponential"},
+            {"scaling": "zscore"},
+            {"seasonality_mode": "both"},
+            {"weekly_seasonality": "sometimes"},
+            {"interval_width": -1.0},
+            {"changepoint_prior_scale": 0.0},
+        ],
+    )
+    def test_invalid_options(self, kwargs):
+        with pytest.raises(ValueError):
+            Prophet(**kwargs)
+
+    def test_unknown_options(self):
+        with pytest.raises(TypeError, match="unexpected keyword argument 'mcmc_samples'"):
+            Prophet(mcmc_samples=100)
+        with pytest.raises(TypeError, match="fit\\(\\) got an unexpected keyword argument 'iters'"):
+            Prophet().fit(daily_df(), iters=10)
+
+    def test_invalid_seasonality(self):
+        model = Prophet()
+        with pytest.raises(ValueError):
+            model.add_seasonality("monthly", 30.5, 0)
+        model.add_seasonality("monthly", 30.5, 5)
+        with pytest.raises(ValueError):
+            model.add_seasonality("monthly", 30.5, 5)
+
+    def test_invalid_timestamps(self):
+        with pytest.raises(ValueError, match="timestamps"):
+            Prophet().fit({"ds": np.linspace(0, 1, 10), "y": np.ones(10)})
+
+    def test_invalid_json(self):
+        with pytest.raises(ValueError, match="invalid Prophet model JSON"):
+            Prophet.from_json("{}")
+
+    def test_pandas(self):
+        pd = pytest.importorskip("pandas")
+        df = pd.DataFrame(daily_df())
+        df["ds"] = pd.to_datetime(df["ds"])
+        model = Prophet(uncertainty_samples=0).fit(df)
+        pred = pd.DataFrame(model.predict(df[["ds"]]))
+        np.testing.assert_array_equal(pred["yhat"], model.predict()["yhat"])
+        with pytest.raises(ValueError, match="timezone"):
+            model.predict(pd.DataFrame({"ds": df["ds"].dt.tz_localize("UTC")}))

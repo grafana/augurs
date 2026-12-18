@@ -95,6 +95,108 @@ def optimize_prophet(
     and `sigma_obs` as floats, and `delta`, `beta` and `trend` as arrays.
     """
 
+class Prophet:
+    """
+    A Prophet forecasting model, fitted with augurs' native optimizer instead of Stan.
+
+    Takes the keyword arguments of `prophet.Prophet`, apart from `holidays`,
+    `mcmc_samples` and `stan_backend`. An argument left out or `None` takes
+    Prophet's default.
+
+    `fit` and `predict` take a table of columns, such as a pandas DataFrame or
+    a dict of arrays: `ds` holds the timestamps, as `datetime64` values without
+    a timezone or integer seconds since the Unix epoch; `y` the values; `cap`
+    and `floor` the logistic growth bounds; and there is a column for each
+    regressor and each condition of a conditional seasonality.
+    """
+
+    def __init__(
+        self,
+        *,
+        growth: Literal["linear", "logistic", "flat"] | None = None,
+        changepoints: npt.ArrayLike | None = None,
+        n_changepoints: int | None = None,
+        changepoint_range: float | None = None,
+        yearly_seasonality: Literal["auto"] | bool | int | None = None,
+        weekly_seasonality: Literal["auto"] | bool | int | None = None,
+        daily_seasonality: Literal["auto"] | bool | int | None = None,
+        seasonality_mode: Literal["additive", "multiplicative"] | None = None,
+        seasonality_prior_scale: float | None = None,
+        holidays_prior_scale: float | None = None,
+        changepoint_prior_scale: float | None = None,
+        holidays_mode: Literal["additive", "multiplicative"] | None = None,
+        interval_width: float | None = None,
+        uncertainty_samples: int | None = None,
+        scaling: Literal["absmax", "minmax"] | None = None,
+    ) -> None: ...
+    def add_seasonality(
+        self,
+        name: str,
+        period: float,
+        fourier_order: int,
+        prior_scale: float | None = None,
+        mode: Literal["additive", "multiplicative"] | None = None,
+        condition_name: str | None = None,
+    ) -> Prophet:
+        """
+        Add a seasonal component with the given period, in days, and number of
+        Fourier terms. With `condition_name`, it only applies where that
+        boolean column is true.
+        """
+
+    def add_regressor(
+        self,
+        name: str,
+        prior_scale: float | None = None,
+        standardize: Literal["auto"] | bool | None = None,
+        mode: Literal["additive", "multiplicative"] | None = None,
+    ) -> Prophet:
+        """
+        Add an extra regressor, whose values the training and prediction data
+        must have in a column of the same name.
+        """
+
+    def fit(
+        self,
+        df: Mapping[str, npt.ArrayLike],
+        *,
+        algorithm: str = "LBFGS",
+        iter: int = 2000,
+        init_alpha: float = 0.001,
+        tol_obj: float = 1e-12,
+        tol_rel_obj: float = 1e4,
+        tol_grad: float = 1e-8,
+        tol_rel_grad: float = 1e7,
+        tol_param: float = 1e-8,
+        history_size: int = 5,
+        jacobian: bool = False,
+    ) -> Prophet:
+        """
+        Fit the model to historical data, with the optimizer options of
+        `optimize_prophet`. Raises `RuntimeError` if the optimization fails.
+        """
+
+    def predict(
+        self, df: Mapping[str, npt.ArrayLike] | None = None
+    ) -> dict[str, npt.NDArray[Any]]:
+        """
+        Predict for the dates in `df`, or the training data if it's left out.
+
+        Returns numpy arrays: `ds` as `datetime64[s]`, `yhat` and `trend`, and
+        `yhat_lower`, `yhat_upper`, `trend_lower` and `trend_upper` unless
+        `uncertainty_samples` is 0.
+        """
+
+    def to_json(self, include_history: bool = True) -> str:
+        """
+        Serialize the model to JSON. Without its history, the JSON is much
+        smaller, and the model can still predict for given dates.
+        """
+
+    @staticmethod
+    def from_json(json: str) -> Prophet:
+        """Load a model serialized with `to_json`."""
+
 DistanceFn = Literal["euclidean"] | Literal["manhattan"]
 
 class Dtw:
