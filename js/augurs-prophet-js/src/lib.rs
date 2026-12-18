@@ -1144,11 +1144,19 @@ pub struct Options {
 
     /// The proportion of the history to consider for potential changepoints.
     ///
-    /// Not used if `changepoints` is provided.
+    /// Not used if `changepoints` or `changepointWindow` is provided.
     ///
     /// Defaults to `0.8` for the first 80% of the data.
     #[tsify(optional)]
     pub changepoint_range: Option<f64>,
+
+    /// The first and last timestamps, inclusive, between which to place
+    /// potential changepoints, instead of the first `changepointRange` of
+    /// the history.
+    ///
+    /// Not used if `changepoints` is provided.
+    #[tsify(optional, type = "[TimestampSeconds, TimestampSeconds]")]
+    pub changepoint_window: Option<(TimestampSeconds, TimestampSeconds)>,
 
     /// How to fit yearly seasonality.
     ///
@@ -1282,6 +1290,7 @@ impl TryFrom<Options> for (Arc<dyn Optimizer>, augurs_prophet::OptProphetOptions
             changepoints: value.changepoints,
             n_changepoints: value.n_changepoints,
             changepoint_range: value.changepoint_range.map(TryInto::try_into).transpose()?,
+            changepoint_window: value.changepoint_window,
             yearly_seasonality: value
                 .yearly_seasonality
                 .map(TryInto::try_into)

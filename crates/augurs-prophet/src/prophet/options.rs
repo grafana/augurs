@@ -161,8 +161,15 @@ pub struct OptProphetOptions {
 
     /// The proportion of the history to consider for potential changepoints.
     ///
-    /// Not used if `changepoints` is provided.
+    /// Not used if `changepoints` or `changepoint_window` is provided.
     pub changepoint_range: Option<PositiveFloat>,
+
+    /// The first and last dates, inclusive, between which to place potential
+    /// changepoints, instead of the first `changepoint_range` of the history.
+    ///
+    /// This is Prophet's `changepoint_range` given as a `(start, end)` tuple.
+    /// Not used if `changepoints` is provided.
+    pub changepoint_window: Option<(TimestampSeconds, TimestampSeconds)>,
 
     /// How to fit yearly seasonality.
     pub yearly_seasonality: Option<SeasonalityOption>,
@@ -237,6 +244,7 @@ impl From<OptProphetOptions> for ProphetOptions {
             changepoint_range: value
                 .changepoint_range
                 .unwrap_or(defaults.changepoint_range),
+            changepoint_window: value.changepoint_window,
             yearly_seasonality: value
                 .yearly_seasonality
                 .unwrap_or(defaults.yearly_seasonality),
@@ -296,10 +304,18 @@ pub struct ProphetOptions {
 
     /// The proportion of the history to consider for potential changepoints.
     ///
-    /// Not used if `changepoints` is provided.
+    /// Not used if `changepoints` or `changepoint_window` is provided.
     ///
     /// Defaults to `0.8` for the first 80% of the data.
     pub changepoint_range: PositiveFloat,
+
+    /// The first and last dates, inclusive, between which to place potential
+    /// changepoints, instead of the first `changepoint_range` of the history.
+    ///
+    /// This is Prophet's `changepoint_range` given as a `(start, end)` tuple.
+    /// Not used if `changepoints` is provided.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub changepoint_window: Option<(TimestampSeconds, TimestampSeconds)>,
 
     /// How to fit yearly seasonality.
     ///
@@ -395,6 +411,7 @@ impl Default for ProphetOptions {
             changepoints: None,
             n_changepoints: 25,
             changepoint_range: 0.8.try_into().unwrap(),
+            changepoint_window: None,
             yearly_seasonality: SeasonalityOption::default(),
             weekly_seasonality: SeasonalityOption::default(),
             daily_seasonality: SeasonalityOption::default(),

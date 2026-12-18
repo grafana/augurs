@@ -495,7 +495,7 @@ mod test_trend {
     use crate::{
         optimizer::mock_optimizer::MockOptimizer,
         testdata::{daily_univariate_ts, train_test_split},
-        GrowthType, IncludeHistory, Scaling, TrainingData,
+        GrowthType, IncludeHistory, Scaling, SeasonalityOption, TrainingData,
     };
 
     #[test]
@@ -630,6 +630,80 @@ mod test_trend {
         ];
         for (a, b) in changepoints_t.iter().zip(expected) {
             assert_approx_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn get_changepoints_window() {
+        let (data, _) = train_test_split(daily_univariate_ts(), 0.5);
+        let (start, end) = (data.ds[100], data.ds[200]);
+        let opts = ProphetOptions {
+            changepoint_window: Some((start, end)),
+            ..ProphetOptions::default()
+        };
+        let mut prophet = Prophet::new(opts, MockOptimizer::new());
+        prophet.preprocess(data.clone()).unwrap();
+        // As in Prophet, evenly through the dates in the window, the first
+        // of which isn't a changepoint and the last of which is.
+        let changepoints = prophet.changepoints.as_ref().unwrap();
+        assert_eq!(changepoints.len() as u32, prophet.opts.n_changepoints);
+        assert!(changepoints.iter().all(|&t| start < t && t <= end));
+        assert_eq!(changepoints.last(), Some(&end));
+
+        let last = data.ds[data.len() - 1];
+        for window in [(end, start), (last + 1, last + 2)] {
+            let opts = ProphetOptions {
+                changepoint_window: Some(window),
+                ..ProphetOptions::default()
+            };
+            let mut prophet = Prophet::new(opts, MockOptimizer::new());
+            let err = prophet.preprocess(data.clone()).unwrap_err();
+            assert!(matches!(
+                err,
+                Error::InvalidChangepointWindow(..) | Error::ChangepointWindowOutsideData
+            ));
+        }
+    }
+
+    #[test]
+    fn yearly_order_capped_by_spacing() {
+        // Four years of monthly data: the closest dates are 28 days apart,
+        // so at most 365.25 / 56 = 6 yearly harmonics are identifiable.
+        let monthly: Vec<_> = (0..48)
+            .map(|i| {
+                NaiveDate::from_ymd_opt(2020 + i / 12, i as u32 % 12 + 1, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp()
+            })
+            .collect();
+        // Dates 200 days apart can't identify a yearly cycle at all.
+        let sparse: Vec<_> = (0..12).map(|i| i * 200 * 86_400).collect();
+        for (ds, yearly, expected) in [
+            (&monthly, SeasonalityOption::Auto, Some(6)),
+            (&monthly, SeasonalityOption::Manual(true), Some(6)),
+            (
+                &monthly,
+                SeasonalityOption::Fourier(10.try_into().unwrap()),
+                Some(10),
+            ),
+            (&sparse, SeasonalityOption::Auto, None),
+        ] {
+            let y = (0..ds.len()).map(|i| i as f64).collect();
+            let data = TrainingData::new(ds.clone(), y).unwrap();
+            let opts = ProphetOptions {
+                yearly_seasonality: yearly,
+                ..ProphetOptions::default()
+            };
+            let mut prophet = Prophet::new(opts, MockOptimizer::new());
+            prophet.preprocess(data).unwrap();
+            let order = prophet
+                .seasonalities
+                .get("yearly")
+                .map(|s| s.fourier_order.get());
+            assert_eq!(order, expected);
         }
     }
 

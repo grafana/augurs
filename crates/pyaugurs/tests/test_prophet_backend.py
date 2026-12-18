@@ -117,6 +117,13 @@ def test_custom_inits():
     # Invalid custom values are replaced by the defaults.
     custom = {"k": "nope", "delta": np.zeros(7)}
     np.testing.assert_allclose(backend.fit(init, data, init=custom)["trend"], expected["trend"])
+    np.testing.assert_allclose(backend.fit(init, data, init={"delta": [[0], [1, 2]]})["trend"], expected["trend"])
+    # As in Prophet 1.6, values may be lists, and only some may be given.
+    # One iteration leaves the result close enough to the start to tell.
+    delta = np.full_like(init["delta"], 0.5)
+    from_list = backend.fit(init, data, init={"delta": delta.tolist()}, iter=1)["delta"]
+    np.testing.assert_array_equal(from_list, backend.fit(init, data, init={"delta": delta}, iter=1)["delta"])
+    assert not np.allclose(from_list, backend.fit(init, data, iter=1)["delta"])
     # `inits` is used as given.
     bad = dict(init, delta=np.zeros(7))
     with pytest.raises(RuntimeError):
