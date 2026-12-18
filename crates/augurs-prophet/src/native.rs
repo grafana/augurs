@@ -113,7 +113,7 @@ fn optimize(
         let settings = Settings::new(opts);
         let newton_ = opts.algorithm == Some(Algorithm::Newton);
         let (beta_start, n_params) = (DELTA + inputs.n_changepoints, inputs.n_params());
-        let x = if solve_beta && !newton_ && model.solve_beta() {
+        let solved = if solve_beta && !newton_ && model.solve_beta() {
             // Optimize the other parameters, with `beta` at its optimum for
             // each, so the full parameter vector `x` changes with `z`.
             let not_beta = |i: usize| i < beta_start || i == n_params - 1;
@@ -121,7 +121,7 @@ fn optimize(
                 .filter(|&i| not_beta(i))
                 .map(|i| x0[i])
                 .collect();
-            let mut x = x0;
+            let mut x = x0.clone();
             let mut grad = vec![0.0; n_params];
             let mut func = |z: &[f64], gz: &mut [f64]| {
                 x[..beta_start].copy_from_slice(&z[..beta_start]);
@@ -131,17 +131,32 @@ fn optimize(
                 gz[beta_start] = grad[n_params - 1];
                 Some(f)
             };
-            let z = minimize(&mut func, z0, &settings)?;
-            // Leave `x` at the optimum.
-            func(&z, &mut vec![0.0; z.len()])
-                .ok_or_else(|| Error::static_str("log density is not finite at the optimum"))?;
-            x
+            let result = minimize(&mut func, z0, &settings).and_then(|z| {
+                // Leave `x` at the optimum.
+                func(&z, &mut vec![0.0; z.len()])
+                    .ok_or_else(|| Error::static_str("log density is not finite at the optimum"))
+            });
+            match result {
+                Ok(_) => Some(x),
+                // Solving for `beta` fails where the system is singular in
+                // floating point, which optimizing `beta` tolerates.
+                Err(e) => {
+                    tracing::debug!("solving for beta failed ({e}); optimizing it instead");
+                    None
+                }
+            }
         } else {
-            let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
-            if newton_ {
-                newton(&mut func, x0, settings.max_iter)?
-            } else {
-                minimize(&mut func, x0, &settings)?
+            None
+        };
+        let x = match solved {
+            Some(x) => x,
+            None => {
+                let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
+                if newton_ {
+                    newton(&mut func, x0, settings.max_iter)?
+                } else {
+                    minimize(&mut func, x0, &settings)?
+                }
             }
         };
 
@@ -429,6 +444,9 @@ impl<'a> Model<'a> {
     /// gradient with respect to `beta` is zero there, the gradient with
     /// `beta` held fixed is the same. The gradient with respect to `beta`
     /// is not computed.
+    ///
+    /// Returns `None` if the objective is not finite, or if solving for
+    /// `beta` fails because the system is singular in floating point.
     fn eval_solving_beta(&mut self, x: &mut [f64], grad: &mut [f64]) -> Option<f64> {
         let Self { inputs, likelihood } = self;
         let Likelihood::Direct(direct) = likelihood else {
@@ -436,7 +454,7 @@ impl<'a> Model<'a> {
         };
         let sigma2 = (2.0 * x[inputs.n_params() - 1]).exp();
         grad.fill(0.0);
-        let rss = direct.rss_solving_beta(inputs, x, sigma2, grad);
+        let rss = direct.rss_solving_beta(inputs, x, sigma2, grad)?;
         inputs.objective(&inputs.unpack(x), sigma2, rss, grad)
     }
 }
@@ -732,7 +750,7 @@ impl Direct {
         x: &mut [f64],
         sigma2: f64,
         grad: &mut [f64],
-    ) -> f64 {
+    ) -> Option<f64> {
         let Self {
             additive,
             xa,
@@ -774,7 +792,9 @@ impl Direct {
         for (k, prec) in inputs.beta_precision.iter().enumerate() {
             a[k * kk + k] += sigma2 * prec;
         }
-        cholesky_solve(&mut a, beta);
+        if !cholesky_solve(&mut a, beta) {
+            return None;
+        }
         for (k, col) in additive.iter() {
             axpy(-beta[*k], col, xa);
         }
@@ -798,7 +818,7 @@ impl Direct {
             seg_grad_t[c] = sgt;
         }
         inputs.backprop_segments(&seg, &seg_grad, &seg_grad_t, grad);
-        rss
+        Some(rss)
     }
 }
 
@@ -888,12 +908,16 @@ fn dot_lanes(a: &[f64], b: &[f64]) -> f64 {
 
 /// Solve `a * x = b` for symmetric positive definite `a`, row-major and
 /// `n x n` where `n = b.len()`, by Cholesky decomposition, overwriting `b`
-/// with `x` and `a` with the decomposition.
-fn cholesky_solve(a: &mut [f64], b: &mut [f64]) {
+/// with `x` and `a` with the decomposition. Returns `false`, leaving `b`
+/// unsolved, if `a` is not positive definite in floating point.
+fn cholesky_solve(a: &mut [f64], b: &mut [f64]) -> bool {
     let n = b.len();
     // a = L L', with L in the lower triangle.
     for j in 0..n {
         let d = (a[j * n + j] - dot(&a[j * n..j * n + j], &a[j * n..j * n + j])).sqrt();
+        if d.is_nan() || d <= 0.0 {
+            return false;
+        }
         a[j * n + j] = d;
         for i in j + 1..n {
             let v = a[i * n + j] - dot(&a[i * n..i * n + j], &a[j * n..j * n + j]);
@@ -908,6 +932,7 @@ fn cholesky_solve(a: &mut [f64], b: &mut [f64]) {
         let v: f64 = (i + 1..n).map(|l| a[l * n + i] * b[l]).sum();
         b[i] = (b[i] - v) / a[i * n + i];
     }
+    true
 }
 
 /// `y += alpha * x`.
@@ -1519,6 +1544,36 @@ mod test {
                 }
             }
         }
+    }
+
+    /// Identical columns make `X_sa' X_sa + sigma^2 P` singular in floating
+    /// point when the priors' precisions round away: here the second pivot
+    /// is exactly 0. The fit should then optimize `beta` itself.
+    #[test]
+    fn falls_back_when_solving_for_beta_fails() {
+        let mut data = data(TrendIndicator::Logistic, false);
+        data.K = 2;
+        data.s_a = vec![1, 1];
+        data.s_m = vec![0, 0];
+        data.sigmas = vec![pf(1e10); 2];
+        data.X = (0..data.T)
+            .flat_map(|i| [f64::from(u8::from(i < 16)); 2])
+            .collect();
+        let mut model = Model::new(&data, false).unwrap();
+        assert!(model.solve_beta());
+        let mut x = [0.8, 0.2, 0.3, -0.2, 0.15, 0.0, 0.0, 0.0];
+        assert!(model.eval_solving_beta(&mut x, &mut [0.0; 8]).is_none());
+
+        let init = InitialParams {
+            k: 0.8,
+            m: 0.2,
+            delta: vec![0.0; 3],
+            beta: vec![0.0; 2],
+            sigma_obs: pf(1.0),
+        };
+        let solved = optimize(&init, &data, &OptimizeOpts::default(), true).unwrap();
+        let joint = optimize(&init, &data, &OptimizeOpts::default(), false).unwrap();
+        assert_eq!(solved.beta, joint.beta);
     }
 
     /// With `beta` solved for, the gradient with respect to the other
