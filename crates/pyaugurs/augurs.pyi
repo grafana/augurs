@@ -183,7 +183,7 @@ class Prophet:
         growth: Literal["linear", "logistic", "flat"] | None = None,
         changepoints: npt.ArrayLike | None = None,
         n_changepoints: int | None = None,
-        changepoint_range: float | None = None,
+        changepoint_range: float | tuple[Any, Any] | None = None,
         yearly_seasonality: Literal["auto"] | bool | int | None = None,
         weekly_seasonality: Literal["auto"] | bool | int | None = None,
         daily_seasonality: Literal["auto"] | bool | int | None = None,

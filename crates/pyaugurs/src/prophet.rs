@@ -7,7 +7,7 @@ use numpy::{
 use pyo3::{
     exceptions::{PyImportError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
-    types::{PyBool, PyDict, PyType},
+    types::{PyBool, PyDict, PyFloat, PyInt, PyTuple, PyType},
 };
 use serde::{Deserialize, Serialize};
 
@@ -517,26 +517,29 @@ impl ProphetBackend {
     }
 }
 
-/// Like Prophet's `sanitize_custom_inits`: use each parameter in `custom`
-/// if it's valid, and the one in `default` otherwise.
+/// Like Prophet 1.6's `sanitize_custom_inits`: use each parameter in
+/// `custom` if it's valid, and the one in `default` otherwise.
 fn sanitize_custom_inits<'py>(
     py: Python<'py>,
     default: &Bound<'py, PyDict>,
     custom: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = default.copy()?;
+    let float = py.get_type::<PyFloat>();
     for param in ["k", "m", "sigma_obs"] {
-        if let Ok(value) = custom.get_item(param).and_then(|v| v.extract::<f64>()) {
+        if let Ok(value) = custom.get_item(param).and_then(|v| float.call1((v,))) {
             out.set_item(param, value)?;
         }
     }
-    let shape = py.import("numpy")?.getattr("shape")?;
+    let numpy = py.import("numpy")?;
     for param in ["delta", "beta"] {
-        if let Ok(value) = custom.get_item(param) {
-            if shape
-                .call1((&value,))?
-                .eq(shape.call1((item(default, param)?,))?)?
-            {
+        // Prophet 1.6 also takes lists, e.g. parameters loaded from JSON.
+        let value = custom
+            .get_item(param)
+            .and_then(|v| numpy.call_method1("asarray", (v, "float")));
+        if let Ok(value) = value {
+            let default_shape = numpy.call_method1("shape", (item(default, param)?,))?;
+            if value.getattr("shape")?.eq(default_shape)? {
                 out.set_item(param, value)?;
             }
         }
@@ -655,21 +658,30 @@ impl Prophet {
             }
             match key.as_str() {
                 "growth" => {
-                    o.growth = Some(match value.extract::<String>()?.as_str() {
-                        "linear" => GrowthType::Linear,
-                        "logistic" => GrowthType::Logistic,
-                        "flat" => GrowthType::Flat,
-                        other => {
-                            return Err(invalid(&key, other, "'linear', 'logistic' or 'flat'"))
+                    o.growth = Some(match value.extract::<String>().ok().as_deref() {
+                        Some("linear") => GrowthType::Linear,
+                        Some("logistic") => GrowthType::Logistic,
+                        Some("flat") => GrowthType::Flat,
+                        _ => {
+                            return Err(PyValueError::new_err(
+                                r#"Parameter "growth" should be "linear", "logistic" or "flat"."#,
+                            ))
                         }
                     })
                 }
                 "changepoints" => o.changepoints = Some(timestamps(&value)?),
                 "n_changepoints" => o.n_changepoints = Some(value.extract()?),
                 // As in Python prophet, a range of 0 leaves no room for changepoints.
-                "changepoint_range" => match value.extract()? {
-                    0.0 => o.n_changepoints = Some(0),
-                    range => o.changepoint_range = Some(positive(range)?),
+                "changepoint_range" => match value.cast::<PyTuple>() {
+                    Ok(window) => o.changepoint_window = Some(changepoint_window(window)?),
+                    Err(_) => match value.extract().map_err(|_| {
+                        PyValueError::new_err(
+                            "changepoint_range must be a number in [0, 1] or a (start, end) tuple of dates",
+                        )
+                    })? {
+                        0.0 => o.n_changepoints = Some(0),
+                        range => o.changepoint_range = Some(positive(range)?),
+                    },
                 },
                 "yearly_seasonality" => o.yearly_seasonality = Some(seasonality_option(&value)?),
                 "weekly_seasonality" => o.weekly_seasonality = Some(seasonality_option(&value)?),
@@ -764,7 +776,7 @@ impl Prophet {
         mut slf: PyRefMut<'py, Self>,
         name: String,
         period: f64,
-        fourier_order: u32,
+        fourier_order: i64,
         prior_scale: Option<f64>,
         mode: Option<&Bound<'py, PyAny>>,
         condition_name: Option<String>,
@@ -773,8 +785,10 @@ impl Prophet {
         if !["daily", "weekly", "yearly"].contains(&name.as_str()) {
             slf.validate_name(&name, Component::Seasonality)?;
         }
-        let fourier_order = NonZeroU32::new(fourier_order)
-            .ok_or_else(|| PyValueError::new_err("fourier_order must be positive"))?;
+        let fourier_order = u32::try_from(fourier_order)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| PyValueError::new_err("Fourier Order must be > 0"))?;
         let mut seasonality = Seasonality::new(positive(period)?, fourier_order);
         if let Some(prior_scale) = prior_scale {
             seasonality = seasonality.with_prior_scale(positive(prior_scale)?);
@@ -1135,6 +1149,54 @@ impl Prophet {
     }
 }
 
+/// Read Prophet's `(start, end)` form of `changepoint_range`, as seconds
+/// since the epoch, with Prophet's checks.
+fn changepoint_window(window: &Bound<'_, PyTuple>) -> PyResult<(i64, i64)> {
+    if window.len() != 2 {
+        return Err(PyValueError::new_err(
+            "changepoint_range tuple must be (start, end)",
+        ));
+    }
+    let py = window.py();
+    let numpy = py.import("numpy")?;
+    let seconds = |date: Bound<'_, PyAny>| -> PyResult<i64> {
+        // pandas and NumPy would read a number as an offset from the epoch.
+        if date.is_instance_of::<PyInt>() || date.is_instance_of::<PyFloat>() {
+            return Err(PyValueError::new_err(
+                "changepoint_range tuple must contain dates, not numbers",
+            ));
+        }
+        let invalid = || PyValueError::new_err("changepoint_range tuple must contain valid dates");
+        // Parse as Prophet does, with pandas: NumPy alone would silently
+        // convert a string's timezone to UTC.
+        let date = match py.import("pandas") {
+            Ok(pandas) => pandas
+                .call_method1("Timestamp", (date,))
+                .map_err(|_| invalid())?,
+            Err(_) => date,
+        };
+        if date.getattr("tzinfo").is_ok_and(|tz| !tz.is_none()) {
+            return Err(PyValueError::new_err(
+                "changepoint_range dates must not have a timezone",
+            ));
+        }
+        let date = numpy
+            .call_method1("datetime64", (date, "s"))
+            .map_err(|_| invalid())?;
+        if numpy.call_method1("isnat", (&date,))?.is_truthy()? {
+            return Err(invalid());
+        }
+        date.call_method1("astype", ("int64",))?.extract()
+    };
+    let (start, end) = (seconds(window.get_item(0)?)?, seconds(window.get_item(1)?)?);
+    if start >= end {
+        return Err(PyValueError::new_err(
+            "changepoint_range start must be before its end",
+        ));
+    }
+    Ok((start, end))
+}
+
 /// Reject a component name Prophet reserves.
 fn validate_reserved(name: &str) -> PyResult<()> {
     const RESERVED: [&str; 11] = [
@@ -1194,6 +1256,9 @@ fn holiday_rows_from(df: &Bound<'_, PyAny>) -> PyResult<Vec<HolidayRow>> {
     ) {
         (None, None) => vec![(0.0, 0.0); n],
         (Some(lower), Some(upper)) => {
+            if lower.iter().chain(&upper).any(|x| x.is_nan()) {
+                return Err(PyValueError::new_err("Found a NaN in holidays dataframe."));
+            }
             if lower.iter().any(|&x| x > 0.0) {
                 return Err(PyValueError::new_err("Holiday lower_window should be <= 0"));
             }

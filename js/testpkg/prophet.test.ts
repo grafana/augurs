@@ -64,6 +64,14 @@ describe('Prophet', () => {
     expect(preds.yhat.point).toHaveLength(y.length);
   });
 
+  it('places changepoints inside changepointWindow', () => {
+    const windowed = new Prophet({ changepointWindow: [ds[0], ds[11]] });
+    windowed.fit({ ds, y });
+    expect(windowed.predict().yhat.point).toHaveLength(y.length);
+    const outside = new Prophet({ changepointWindow: [ds[23] + 1, ds[23] + 2] });
+    expect(() => outside.fit({ ds, y })).toThrow(/overlap the training data/);
+  });
+
   it('returns regular arrays', () => {
     const prophet = new Prophet({ optimizer });
     prophet.fit({ ds, y });

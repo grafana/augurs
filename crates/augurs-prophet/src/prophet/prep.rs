@@ -494,12 +494,14 @@ impl<O> Prophet<O> {
         name: &str,
         opt: SeasonalityOption,
         auto_disable: bool,
-        default_order: NonZeroU32,
+        default_order: u32,
     ) -> Option<NonZeroU32> {
         match opt {
             SeasonalityOption::Auto if self.seasonalities.contains_key(name) => None,
             SeasonalityOption::Auto if auto_disable => None,
-            SeasonalityOption::Auto | SeasonalityOption::Manual(true) => Some(default_order),
+            SeasonalityOption::Auto | SeasonalityOption::Manual(true) => {
+                NonZeroU32::new(default_order)
+            }
             SeasonalityOption::Manual(false) => None,
             SeasonalityOption::Fourier(order) => Some(order),
         }
@@ -507,7 +509,8 @@ impl<O> Prophet<O> {
 
     /// Setup seasonalities that were configured to be automatically determined.
     ///
-    /// Turns on yearly seasonality if there is >=2 years of history.
+    /// Turns on yearly seasonality if there is >=2 years of history, with an
+    /// order no higher than the spacing between dates can identify.
     /// Turns on weekly seasonality if there is >=2 weeks of history, and the
     /// spacing between dates in the history is <7 days.
     /// Turns on daily seasonality if there is >=2 days of history, and the
@@ -531,11 +534,15 @@ impl<O> Prophet<O> {
             .ok_or(Error::NotEnoughData)?;
         let range = (last_date - first_date) as f64;
         let yearly_disable = range < 2.0 * ONE_YEAR_IN_SECONDS;
+        // As in Prophet 1.6, harmonics above the Nyquist limit of the spacing,
+        // period / (2 * min_diff), alias onto lower ones, so the default order
+        // stops there. An order given explicitly is left alone.
+        let nyquist = 365.25 / (2.0 * min_diff as f64 / ONE_DAY_IN_SECONDS);
         if let Some(fourier_order) = self.handle_seasonality_opt(
             "yearly",
             self.opts.yearly_seasonality,
             yearly_disable,
-            NonZeroU32::new(10).unwrap(),
+            (nyquist as u32).min(10),
         ) {
             self.add_seasonality(
                 "yearly".to_string(),
@@ -545,12 +552,9 @@ impl<O> Prophet<O> {
 
         let weekly_disable =
             range < 2.0 * ONE_WEEK_IN_SECONDS || min_diff as f64 >= ONE_WEEK_IN_SECONDS;
-        if let Some(fourier_order) = self.handle_seasonality_opt(
-            "weekly",
-            self.opts.weekly_seasonality,
-            weekly_disable,
-            3.try_into().unwrap(),
-        ) {
+        if let Some(fourier_order) =
+            self.handle_seasonality_opt("weekly", self.opts.weekly_seasonality, weekly_disable, 3)
+        {
             self.add_seasonality(
                 "weekly".to_string(),
                 Seasonality::new(7.0.try_into().unwrap(), fourier_order),
@@ -559,12 +563,9 @@ impl<O> Prophet<O> {
 
         let daily_disable =
             range < 2.0 * ONE_DAY_IN_SECONDS || min_diff as f64 >= ONE_DAY_IN_SECONDS;
-        if let Some(fourier_order) = self.handle_seasonality_opt(
-            "daily",
-            self.opts.daily_seasonality,
-            daily_disable,
-            4.try_into().unwrap(),
-        ) {
+        if let Some(fourier_order) =
+            self.handle_seasonality_opt("daily", self.opts.daily_seasonality, daily_disable, 4)
+        {
             self.add_seasonality(
                 "daily".to_string(),
                 Seasonality::new(1.0.try_into().unwrap(), fourier_order),
@@ -902,17 +903,35 @@ impl<O> Prophet<O> {
             }
             changepoints.clone()
         } else {
-            let changepoint_range = *self.opts.changepoint_range;
-            if changepoint_range > 1.0 {
-                return Err(Error::InvalidChangepointRange(changepoint_range));
-            }
-            let hist_size = (ds.len() as f64 * changepoint_range).floor() as usize;
+            // The history in which to place changepoints: the dates inside
+            // the window, or the first `changepoint_range` of them.
+            let ds = match self.opts.changepoint_window {
+                Some((start, end)) => {
+                    if start >= end {
+                        return Err(Error::InvalidChangepointWindow(start, end));
+                    }
+                    let first = ds.partition_point(|&t| t < start);
+                    let last = ds.partition_point(|&t| t <= end);
+                    if first == last {
+                        return Err(Error::ChangepointWindowOutsideData);
+                    }
+                    &ds[first..last]
+                }
+                None => {
+                    let changepoint_range = *self.opts.changepoint_range;
+                    if changepoint_range > 1.0 {
+                        return Err(Error::InvalidChangepointRange(changepoint_range));
+                    }
+                    &ds[..(ds.len() as f64 * changepoint_range).floor() as usize]
+                }
+            };
+            let hist_size = ds.len();
             let mut n_changepoints = self.opts.n_changepoints as usize;
             if n_changepoints + 1 > hist_size {
                 n_changepoints = hist_size.saturating_sub(1);
             }
             if n_changepoints > 0 {
-                // Place changepoints evenly through the first `changepoint_range` percent of the history.
+                // Place changepoints evenly through those dates.
                 // let step = ((hist_size - 1) as f64 / (n_changepoints + 1) as f64).round();
                 // let cp_indices = (0..(hist_size - 1)).step_by(step as usize);
                 let cp_indices = (0..(n_changepoints + 1)).map(|i| {
