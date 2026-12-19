@@ -642,12 +642,13 @@ impl<'a> Model<'a> {
             let per_segment =
                 linear.then(|| PerSegment::cost(&inputs, additive.len(), multiplicative.len()));
             // Only look for distinct rows if they could make the direct
-            // evaluation the cheaper, and use them if they make it cheaper.
-            let cheapest_direct = Direct::cost(n, k, None).min(Direct::cost(n, k, Some(1)));
-            let rows = per_segment
-                .is_none_or(|cost| cost >= cheapest_direct)
-                .then(|| DistinctRows::new(&columns, n))
-                .filter(|rows| Direct::cost(n, k, Some(rows.len())) < Direct::cost(n, k, None));
+            // evaluation cheaper, even than the per-segment projection, and
+            // use them if they make it cheaper.
+            let best_case = Direct::cost(n, k, Some(1));
+            let rows = (best_case < Direct::cost(n, k, None)
+                && per_segment.is_none_or(|cost| cost >= best_case))
+            .then(|| DistinctRows::new(&columns, n))
+            .filter(|rows| Direct::cost(n, k, Some(rows.len())) < Direct::cost(n, k, None));
             let direct = Direct::cost(n, k, rows.as_ref().map(DistinctRows::len));
             match per_segment {
                 Some(cost) if cost < direct => {
