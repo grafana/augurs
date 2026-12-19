@@ -61,6 +61,8 @@ impl Default for Settings {
 pub(crate) struct Chain {
     /// The draws, one after another, each of `dims` values.
     pub(crate) draws: Vec<f64>,
+    /// The mean of the potential over the draws.
+    pub(crate) mean_potential: f64,
     /// How many sampling iterations ended in a divergence.
     pub(crate) divergences: u32,
     /// How many sampling iterations stopped at the maximum tree depth.
@@ -71,13 +73,22 @@ pub(crate) struct Chain {
     pub(crate) n_leapfrog: u64,
 }
 
-/// Run a chain of the sampler from `init`.
-pub(crate) fn sample<P: Potential, R: Rng>(
+/// A chain during warmup.
+pub(crate) struct Warmup<P, R> {
+    nuts: Nuts<P, R>,
+    stepsize: StepsizeAdaptation,
+    metric: VarAdaptation,
+    /// The potential after each warmup iteration so far.
+    potentials: Vec<f64>,
+}
+
+/// Start a chain at `init`.
+pub(crate) fn start<P: Potential, R: Rng>(
     potential: P,
     rng: R,
     init: &[f64],
     settings: &Settings,
-) -> Result<Chain, Error> {
+) -> Result<Warmup<P, R>, Error> {
     let dims = init.len();
     let mut nuts = Nuts::new(potential, rng, init, settings.max_depth);
     // Like Stan, reject an initial point where the density can't be evaluated.
@@ -89,35 +100,111 @@ pub(crate) fn sample<P: Potential, R: Rng>(
     }
 
     // CmdStan's default initial step size, 1, sets the adaptation's mu.
-    let mut stepsize = StepsizeAdaptation::new(10.0_f64.ln(), settings.delta);
-    let mut metric = VarAdaptation::new(dims, settings.warmup, 75, 50, 25);
+    let stepsize = StepsizeAdaptation::new(10.0_f64.ln(), settings.delta);
+    let metric = VarAdaptation::new(dims, settings.warmup, 75, 50, 25);
     nuts.init_stepsize()?;
-    for _ in 0..settings.warmup {
-        let accept_stat = nuts.transition();
-        stepsize.learn_stepsize(&mut nuts.nom_epsilon, accept_stat);
-        if metric.learn_variance(&mut nuts.inv_metric, &nuts.z.q)? {
-            nuts.init_stepsize()?;
-            stepsize.mu = (10.0 * nuts.nom_epsilon).ln();
-            stepsize.restart();
-        }
-    }
-    stepsize.complete_adaptation(&mut nuts.nom_epsilon);
+    Ok(Warmup {
+        nuts,
+        stepsize,
+        metric,
+        potentials: Vec::with_capacity(settings.warmup as usize),
+    })
+}
 
-    let mut chain = Chain {
-        draws: Vec::with_capacity(settings.samples as usize * dims),
-        divergences: 0,
-        max_depth_hits: 0,
-        stepsize: nuts.nom_epsilon,
-        n_leapfrog: 0,
-    };
-    for _ in 0..settings.samples {
-        nuts.transition();
-        chain.draws.extend_from_slice(&nuts.z.q);
-        chain.divergences += u32::from(nuts.divergent);
-        chain.max_depth_hits += u32::from(nuts.depth >= nuts.max_depth);
-        chain.n_leapfrog += u64::from(nuts.n_leapfrog);
+impl<P: Potential, R: Rng> Warmup<P, R> {
+    /// Run warmup until `iterations` iterations have run in all, or warmup
+    /// is over.
+    pub(crate) fn run(&mut self, iterations: u32, settings: &Settings) -> Result<(), Error> {
+        let Self {
+            nuts,
+            stepsize,
+            metric,
+            potentials,
+        } = self;
+        while potentials.len() < iterations.min(settings.warmup) as usize {
+            let accept_stat = nuts.transition();
+            stepsize.learn_stepsize(&mut nuts.nom_epsilon, accept_stat);
+            if metric.learn_variance(&mut nuts.inv_metric, &nuts.z.q)? {
+                nuts.init_stepsize()?;
+                stepsize.mu = (10.0 * nuts.nom_epsilon).ln();
+                stepsize.restart();
+            }
+            potentials.push(nuts.z.v);
+        }
+        Ok(())
     }
-    Ok(chain)
+
+    /// The mean of the potential over the last `n` warmup iterations.
+    fn recent_potential(&self, n: usize) -> f64 {
+        let recent = &self.potentials[self.potentials.len().saturating_sub(n)..];
+        recent.iter().sum::<f64>() / recent.len() as f64
+    }
+
+    /// Finish warmup, then draw the samples.
+    pub(crate) fn finish(mut self, settings: &Settings) -> Result<Chain, Error> {
+        self.run(settings.warmup, settings)?;
+        let Self {
+            mut nuts, stepsize, ..
+        } = self;
+        stepsize.complete_adaptation(&mut nuts.nom_epsilon);
+
+        let dims = nuts.z.q.len();
+        let mut chain = Chain {
+            draws: Vec::with_capacity(settings.samples as usize * dims),
+            mean_potential: 0.0,
+            divergences: 0,
+            max_depth_hits: 0,
+            stepsize: nuts.nom_epsilon,
+            n_leapfrog: 0,
+        };
+        for _ in 0..settings.samples {
+            nuts.transition();
+            chain.draws.extend_from_slice(&nuts.z.q);
+            chain.mean_potential += nuts.z.v;
+            chain.divergences += u32::from(nuts.divergent);
+            chain.max_depth_hits += u32::from(nuts.depth >= nuts.max_depth);
+            chain.n_leapfrog += u64::from(nuts.n_leapfrog);
+        }
+        chain.mean_potential /= f64::from(settings.samples);
+        Ok(chain)
+    }
+}
+
+/// Move each chain whose potential over its last `n` warmup iterations is
+/// higher on average than the lowest chain's by more than `margin`, to the
+/// position of that chain, keeping its own step size and random numbers.
+/// Returns the chains moved.
+///
+/// A moved chain's estimate of the metric starts again, so that it doesn't
+/// include draws from where the chain was. Before the first adaptation
+/// window, at the end of Stan's initial stage of warmup, there are none, but
+/// with less than 150 warmup iterations that stage is shorter.
+///
+/// A chain can settle in a region of much lower density than the others
+/// find, and stay there: a local mode, or a ridge it can't leave in a
+/// reasonable number of steps. Moving it early in warmup lets it adapt to,
+/// and sample, the region the other chains found instead. Warmup draws are
+/// discarded, so this doesn't change the distribution being sampled.
+pub(crate) fn rescue<P: Potential, R: Rng>(
+    chains: &mut [Warmup<P, R>],
+    n: usize,
+    margin: f64,
+) -> Vec<usize> {
+    let recent: Vec<f64> = chains.iter().map(|c| c.recent_potential(n)).collect();
+    let Some(best) = (0..chains.len()).min_by(|&a, &b| recent[a].total_cmp(&recent[b])) else {
+        return vec![];
+    };
+    let q = chains[best].nuts.z.q.clone();
+    let moved: Vec<usize> = (0..chains.len())
+        .filter(|&i| recent[i] - recent[best] > margin)
+        .collect();
+    for &i in &moved {
+        let chain = &mut chains[i];
+        chain.nuts.z.q.copy_from_slice(&q);
+        chain.nuts.update_potential_gradient();
+        chain.metric.estimator.restart();
+    }
+    moved
 }
 
 /// A point in phase space: a position, a momentum, and the potential and its
@@ -778,6 +865,16 @@ mod test {
 
     use super::*;
 
+    /// Run a chain of the sampler from `init`.
+    fn sample<P: Potential, R: Rng>(
+        potential: P,
+        rng: R,
+        init: &[f64],
+        settings: &Settings,
+    ) -> Result<Chain, Error> {
+        start(potential, rng, init, settings)?.finish(settings)
+    }
+
     /// The ends of the metric adaptation windows, as iteration numbers.
     fn window_ends(warmup: u32) -> Vec<i64> {
         let mut adaptation = VarAdaptation::new(1, warmup, 75, 50, 25);
@@ -852,6 +949,78 @@ mod test {
         assert_eq!(chain.divergences, 0);
         // The metric adapted to the scales, so the step size is near 1, not 0.01.
         assert!(chain.stepsize > 0.3, "step size {}", chain.stepsize);
+    }
+
+    /// A chain that settles in a much poorer mode than another is moved to
+    /// the other's position, and then samples the better mode.
+    #[test]
+    fn rescue_moves_stuck_chains() {
+        // Normal modes at 6 and -6 with standard deviation 0.5, the one at -6
+        // 25 nats lower, with a barrier between them too high to cross.
+        let potential = |q: &[f64], g: &mut [f64]| {
+            let (a, b) = ((q[0] - 6.0) / 0.5, (q[0] + 6.0) / 0.5);
+            let (va, vb) = (0.5 * a * a, 0.5 * b * b + 25.0);
+            // -log(exp(-va) + exp(-vb)), and its derivative.
+            let weight_a = 1.0 / (1.0 + (va - vb).exp());
+            g[0] = (weight_a * a + (1.0 - weight_a) * b) / 0.5;
+            Some(va.min(vb) - (-(va - vb).abs()).exp().ln_1p())
+        };
+        let settings = Settings {
+            warmup: 150,
+            samples: 100,
+            ..Default::default()
+        };
+        let run = |rescue: bool| {
+            let mut chains: Vec<_> = [6.0, -6.0]
+                .into_iter()
+                .zip(0..)
+                .map(|(x, seed)| {
+                    start(potential, StdRng::seed_from_u64(seed), &[x], &settings).unwrap()
+                })
+                .collect();
+            for chain in &mut chains {
+                chain.run(75, &settings).unwrap();
+            }
+            let moved = if rescue {
+                super::rescue(&mut chains, 25, 20.0)
+            } else {
+                vec![]
+            };
+            let means: Vec<f64> = chains
+                .into_iter()
+                .map(|c| {
+                    let draws = c.finish(&settings).unwrap().draws;
+                    draws.iter().sum::<f64>() / draws.len() as f64
+                })
+                .collect();
+            (moved, means)
+        };
+        let (_, means) = run(false);
+        assert!(means[1] < -5.0, "the second chain left its mode: {means:?}");
+        let (moved, means) = run(true);
+        assert_eq!(moved, [1]);
+        assert!(means.iter().all(|m| (m - 6.0).abs() < 0.5), "{means:?}");
+
+        // With 100 warmup iterations, the first adaptation window starts at
+        // iteration 15, so by iteration 50 each chain's estimate of the metric
+        // has 35 draws. The moved chain's starts again.
+        let settings = Settings {
+            warmup: 100,
+            ..settings
+        };
+        let mut chains: Vec<_> = [6.0, -6.0]
+            .into_iter()
+            .zip(0..)
+            .map(|(x, seed)| {
+                start(potential, StdRng::seed_from_u64(seed), &[x], &settings).unwrap()
+            })
+            .collect();
+        for chain in &mut chains {
+            chain.run(50, &settings).unwrap();
+        }
+        assert_eq!(super::rescue(&mut chains, 25, 20.0), [1]);
+        assert_eq!(chains[0].metric.estimator.n, 35.0);
+        assert_eq!(chains[1].metric.estimator.n, 0.0);
     }
 
     #[test]

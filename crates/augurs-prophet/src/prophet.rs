@@ -1187,7 +1187,8 @@ mod test_fit {
         optimizer::{mock_optimizer::MockOptimizer, InitialParams},
         testdata::{daily_univariate_ts, train_test_splitn},
         Error, FeaturePrediction, GrowthType, NativeOptimizer, PredictionData, Prophet,
-        ProphetOptions, Regressor, SampleOpts, TimestampSeconds, TrainingData, TrendIndicator,
+        ProphetOptions, Regressor, SampleOpts, SeasonalityOption, TimestampSeconds, TrainingData,
+        TrendIndicator,
     };
     use itertools::izip;
     use std::collections::HashMap;
@@ -1345,6 +1346,74 @@ mod test_fit {
             &prophet.predict(None).unwrap().yhat.point,
             &vec![5.0; train.len()],
         );
+    }
+
+    /// With a logistic trend and only additive features, `beta` is integrated
+    /// out while sampling, so the chains mix: without that, about 95% of these
+    /// draws hit the maximum tree depth. With this seed, one chain then settles
+    /// in a poorer mode early in warmup, with a larger `sigma_obs`, and is
+    /// moved to the best chain, so all the chains agree.
+    #[test]
+    fn fit_mcmc_logistic() {
+        let train = daily_univariate_ts();
+        let train = train.clone().with_cap(vec![80.0; train.len()]).unwrap();
+        let opts = ProphetOptions {
+            growth: GrowthType::Logistic,
+            ..Default::default()
+        };
+        let mut mcmc = Prophet::new(opts, NativeOptimizer::new());
+        let sample_opts = SampleOpts {
+            warmup: Some(150),
+            samples: Some(50),
+            seed: Some(1),
+            ..Default::default()
+        };
+        mcmc.fit_mcmc(train, sample_opts).unwrap();
+        let samples = mcmc.samples.as_ref().unwrap();
+        assert_eq!(samples.len(), 200);
+        assert!(
+            samples.max_treedepth_hits < 20,
+            "{} draws hit the maximum tree depth",
+            samples.max_treedepth_hits
+        );
+        let sigma: Vec<f64> = samples
+            .sigma_obs
+            .as_chunks::<50>()
+            .0
+            .iter()
+            .map(|chain| chain.iter().map(|s| **s).sum::<f64>() / 50.0)
+            .collect();
+        let (lo, hi) = (
+            sigma.iter().copied().nanmin(true),
+            sigma.iter().copied().nanmax(true),
+        );
+        assert!(
+            hi < 1.1 * lo,
+            "the chains' mean sigma_obs differ: {sigma:?}"
+        );
+    }
+
+    /// Without features, a logistic trend has no `beta` to integrate out.
+    #[test]
+    fn fit_mcmc_logistic_trend_only() {
+        let train = daily_univariate_ts();
+        let train = train.clone().with_cap(vec![80.0; train.len()]).unwrap();
+        let opts = ProphetOptions {
+            growth: GrowthType::Logistic,
+            yearly_seasonality: SeasonalityOption::Manual(false),
+            weekly_seasonality: SeasonalityOption::Manual(false),
+            daily_seasonality: SeasonalityOption::Manual(false),
+            ..Default::default()
+        };
+        let mut mcmc = Prophet::new(opts, NativeOptimizer::new());
+        let sample_opts = SampleOpts {
+            warmup: Some(20),
+            samples: Some(10),
+            seed: Some(1),
+            ..Default::default()
+        };
+        mcmc.fit_mcmc(train, sample_opts).unwrap();
+        assert_eq!(mcmc.samples.as_ref().unwrap().len(), 40);
     }
 
     // Regression test for https://github.com/grafana/augurs/issues/209.
