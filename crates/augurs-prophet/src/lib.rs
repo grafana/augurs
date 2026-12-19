@@ -4,6 +4,7 @@ mod error;
 mod features;
 pub mod forecaster;
 mod native;
+mod nuts;
 // Export the optimizer module so that users can implement their own
 // optimizers.
 pub mod optimizer;
@@ -26,7 +27,7 @@ pub use data::{PredictionData, TrainingData};
 pub use error::Error;
 pub use features::{FeatureMode, Holiday, HolidayOccurrence, Regressor, Seasonality, Standardize};
 pub use native::NativeOptimizer;
-pub use optimizer::{Algorithm, Optimizer, TrendIndicator};
+pub use optimizer::{Algorithm, Optimizer, SampleOpts, Samples, TrendIndicator};
 pub use positive_float::{PositiveFloat, TryFromFloatError};
 pub use prophet::{
     options::{

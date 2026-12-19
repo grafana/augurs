@@ -222,6 +222,111 @@ pub struct OptimizeOpts {
     pub refresh: Option<u32>,
 }
 
+/// Arguments for MCMC sampling, with the No-U-Turn sampler.
+///
+/// Options left as `None` take CmdStan's defaults.
+#[derive(Default, Debug, Clone)]
+pub struct SampleOpts {
+    /// The number of chains. Defaults to 4.
+    pub chains: Option<u32>,
+    /// The number of warmup (adaptation) iterations in each chain, whose
+    /// draws are discarded. Defaults to 1000.
+    ///
+    /// As in Stan, with fewer than 150 (too few for the adaptation's three
+    /// stages) only the step size is adapted, not the metric, so sampling is
+    /// slower.
+    pub warmup: Option<u32>,
+    /// The number of draws from each chain. Defaults to 1000.
+    pub samples: Option<u32>,
+    /// The random seed of the sampler. Defaults to a random one.
+    ///
+    /// Predictions' intervals are simulated with other random numbers, so
+    /// with a seed the draws are reproducible but intervals vary slightly.
+    pub seed: Option<u64>,
+    /// The average acceptance statistic that step size adaptation aims for,
+    /// between 0 and 1. Raising it towards 1 gives smaller steps, which can
+    /// remove divergences. Defaults to 0.8.
+    pub adapt_delta: Option<f64>,
+    /// The maximum depth of each trajectory's tree, so each iteration takes
+    /// at most `2^max_treedepth` steps. Defaults to 10.
+    pub max_treedepth: Option<u32>,
+}
+
+/// Draws from the posterior distribution of the parameters, from MCMC sampling.
+///
+/// Each field holds one value per draw, from every chain in turn.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Samples {
+    /// Base trend growth rate.
+    pub k: Vec<f64>,
+    /// Trend offset.
+    pub m: Vec<f64>,
+    /// Observation noise.
+    pub sigma_obs: Vec<PositiveFloat>,
+    /// Trend rate adjustments.
+    pub delta: Vec<Vec<f64>>,
+    /// Regressor coefficients.
+    pub beta: Vec<Vec<f64>>,
+    /// How many draws ended in a divergence, a sign that the sampler may not
+    /// have explored the posterior well.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub divergences: u32,
+    /// How many draws stopped at the maximum tree depth, a sign that the
+    /// sampler was inefficient.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_treedepth_hits: u32,
+}
+
+impl Samples {
+    /// The number of draws.
+    pub fn len(&self) -> usize {
+        self.k.len()
+    }
+
+    /// Whether there are no draws.
+    pub fn is_empty(&self) -> bool {
+        self.k.is_empty()
+    }
+
+    /// The `i`th draw.
+    pub(crate) fn draw(&self, i: usize) -> OptimizedParams {
+        OptimizedParams {
+            k: self.k[i],
+            m: self.m[i],
+            sigma_obs: self.sigma_obs[i],
+            delta: self.delta[i].clone(),
+            beta: self.beta[i].clone(),
+            trend: Vec::new(),
+        }
+    }
+
+    /// The mean of the draws, which, as in Prophet, gives the point
+    /// predictions. `trend` is left empty: predicting doesn't use it.
+    ///
+    /// Returns `None` if there are no draws.
+    pub(crate) fn mean(&self) -> Option<OptimizedParams> {
+        let n = self.len() as f64;
+        let mean = |x: &[f64]| x.iter().sum::<f64>() / n;
+        let mean_rows = |rows: &[Vec<f64>]| {
+            let mut sum = vec![0.0; rows.first().map_or(0, Vec::len)];
+            for row in rows {
+                sum.iter_mut().zip(row).for_each(|(s, x)| *s += x);
+            }
+            sum.into_iter().map(|s| s / n).collect()
+        };
+        let sigma_obs = self.sigma_obs.iter().map(|&s| f64::from(s)).sum::<f64>() / n;
+        Some(OptimizedParams {
+            k: mean(&self.k),
+            m: mean(&self.m),
+            sigma_obs: sigma_obs.try_into().ok()?,
+            delta: mean_rows(&self.delta),
+            beta: mean_rows(&self.beta),
+            trend: Vec::new(),
+        })
+    }
+}
+
 /// The optimized parameters.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -290,6 +395,23 @@ pub trait Optimizer: std::fmt::Debug {
         data: &Data,
         opts: &OptimizeOpts,
     ) -> Result<OptimizedParams, Error>;
+
+    /// Draw samples from the posterior distribution of the parameters by
+    /// MCMC, starting every chain from `init`.
+    ///
+    /// The default implementation returns an error: only
+    /// [`NativeOptimizer`](crate::NativeOptimizer) can sample.
+    fn sample(
+        &self,
+        init: &InitialParams,
+        data: &Data,
+        opts: &SampleOpts,
+    ) -> Result<Samples, Error> {
+        let _ = (init, data, opts);
+        Err(Error::static_str(
+            "this optimizer does not support MCMC sampling",
+        ))
+    }
 }
 
 /// An implementation of `Optimize` which simply delegates to the
@@ -303,6 +425,15 @@ impl Optimizer for Arc<dyn Optimizer> {
         opts: &OptimizeOpts,
     ) -> Result<OptimizedParams, Error> {
         (**self).optimize(init, data, opts)
+    }
+
+    fn sample(
+        &self,
+        init: &InitialParams,
+        data: &Data,
+        opts: &SampleOpts,
+    ) -> Result<Samples, Error> {
+        (**self).sample(init, data, opts)
     }
 }
 

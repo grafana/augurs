@@ -14,7 +14,7 @@ use prep::{ComponentColumns, Modes, ProcessedData, Scales};
 
 use crate::{
     forecaster::ProphetForecaster,
-    optimizer::{InitialParams, OptimizeOpts, OptimizedParams, Optimizer},
+    optimizer::{InitialParams, OptimizeOpts, OptimizedParams, Optimizer, SampleOpts, Samples},
     Error, EstimationMode, FeaturePrediction, GrowthType, IncludeHistory, IntervalWidth,
     PredictionData, Predictions, Regressor, Seasonality, TimestampSeconds, TrainingData,
 };
@@ -90,8 +90,16 @@ pub struct Prophet<O> {
     #[cfg_attr(feature = "serde", serde(skip))]
     init: Option<InitialParams>,
 
-    /// The optimized model, if it has been fit.
+    /// The optimized model, if it has been fit; for a model fit with MCMC,
+    /// the mean of the draws.
     optimized: Option<OptimizedParams>,
+
+    /// The draws, if the model was fit with MCMC.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    samples: Option<Samples>,
 }
 
 // All public methods should live in this `impl` even if they call
@@ -115,6 +123,7 @@ impl<O> Prophet<O> {
             history_dates: None,
             init: None,
             optimized: None,
+            samples: None,
         }
     }
 
@@ -202,7 +211,10 @@ impl<O> Prophet<O> {
             scales.y_scale,
         )?;
         let features = self.make_all_features(&df)?;
-        let seasonal_components = self.predict_features(&features, params, scales.y_scale)?;
+        let mut seasonal_components = self.predict_features(&features, params, scales.y_scale)?;
+        if let (Some(samples), true) = (&self.samples, self.opts.uncertainty_samples > 0) {
+            self.component_intervals(&features, samples, &mut seasonal_components, scales.y_scale);
+        }
 
         let yhat_point = izip!(
             &trend.point,
@@ -218,10 +230,18 @@ impl<O> Prophet<O> {
         };
 
         if self.opts.uncertainty_samples > 0 {
+            let draws = match &self.samples {
+                Some(samples) => (0..samples.len()).map(|i| samples.draw(i)).collect(),
+                None => vec![],
+            };
             self.predict_uncertainty(
                 &df,
-                &seasonal_components,
-                params,
+                &features,
+                if draws.is_empty() {
+                    std::slice::from_ref(params)
+                } else {
+                    &draws
+                },
                 changepoints_t,
                 &mut yhat,
                 &mut trend,
@@ -341,6 +361,7 @@ impl<O: Optimizer + 'static> Prophet<O> {
             opts: self.opts,
             regressors: self.regressors,
             optimized: self.optimized,
+            samples: self.samples,
             changepoints: self.changepoints,
             changepoints_t: self.changepoints_t,
             init: self.init,
@@ -372,44 +393,86 @@ impl<O: Optimizer> Prophet<O> {
     pub fn fit(&mut self, data: TrainingData, mut opts: OptimizeOpts) -> Result<(), Error> {
         let preprocessed = self.preprocess(data)?;
         let init = preprocessed.calculate_initial_params(&self.opts)?;
-        // TODO: call `sample` if `self.opts.estimation == EstimationMode::Mcmc`.
-        // We'll first need to add a `sample` method to the Optimizer trait, then accept
-        // a different set of options in `opts`, and also update `OptimizedParams` to
-        // include every MCMC sample.
         if opts.jacobian.is_none() {
             let use_jacobian = self.opts.estimation == EstimationMode::Map;
             opts.jacobian = Some(use_jacobian);
         }
-        let y = &preprocessed.data.y;
-        let constant = y.windows(2).all(|w| w[0] == w[1]);
-        let optimized =
-            if constant && matches!(self.opts.growth, GrowthType::Linear | GrowthType::Flat) {
-                // Like the Python library, don't optimize a constant series: the
-                // initial parameters already fit it exactly, and the likelihood
-                // is unbounded as `sigma_obs` goes to zero, so optimizers can fail.
-                OptimizedParams {
-                    k: init.k,
-                    m: init.m,
-                    sigma_obs: 1e-9.try_into().expect("1e-9 is positive and finite"),
-                    delta: init.delta.clone(),
-                    beta: init.beta.clone(),
-                    trend: preprocessed
-                        .data
-                        .t
-                        .iter()
-                        .map(|t| init.k * t + init.m)
-                        .collect(),
-                }
-            } else {
-                self.optimizer
-                    .optimize(&init, &preprocessed.data, &opts)
-                    .map_err(|e| Error::OptimizationFailed(e.to_string()))?
-            };
+        let optimized = match self.constant_fit(&preprocessed, &init) {
+            Some(params) => params,
+            None => self
+                .optimizer
+                .optimize(&init, &preprocessed.data, &opts)
+                .map_err(|e| Error::OptimizationFailed(e.to_string()))?,
+        };
         self.optimized = Some(optimized);
+        self.samples = None;
         self.history = Some(preprocessed.history);
         self.history_dates = Some(preprocessed.history_dates);
         self.init = Some(init);
         Ok(())
+    }
+
+    /// Fit the Prophet model to some training data with MCMC sampling, like
+    /// Prophet's `mcmc_samples` option, instead of optimizing it.
+    ///
+    /// Each chain starts from the same initial parameters as `fit` does.
+    /// Predictions then use the mean of the draws for the trend and each
+    /// component, and the draws for their uncertainty intervals.
+    ///
+    /// Prophet's `mcmc_samples=n` runs 4 chains of `n / 2` warmup and
+    /// `n / 2` sampling iterations each: set [`SampleOpts::warmup`] and
+    /// [`SampleOpts::samples`] to `n / 2` to do the same.
+    pub fn fit_mcmc(&mut self, data: TrainingData, opts: SampleOpts) -> Result<(), Error> {
+        let preprocessed = self.preprocess(data)?;
+        let init = preprocessed.calculate_initial_params(&self.opts)?;
+        let (optimized, samples) = match self.constant_fit(&preprocessed, &init) {
+            // As in Prophet, a constant series isn't sampled either.
+            Some(params) => (params, None),
+            None => {
+                let samples = self
+                    .optimizer
+                    .sample(&init, &preprocessed.data, &opts)
+                    .map_err(|e| Error::OptimizationFailed(e.to_string()))?;
+                let mean = samples.mean().ok_or_else(|| {
+                    Error::OptimizationFailed("sampling produced no draws".to_string())
+                })?;
+                (mean, Some(samples))
+            }
+        };
+        self.optimized = Some(optimized);
+        self.samples = samples;
+        self.history = Some(preprocessed.history);
+        self.history_dates = Some(preprocessed.history_dates);
+        self.init = Some(init);
+        Ok(())
+    }
+
+    /// Like the Python library, don't fit a constant series with linear or
+    /// flat growth: the initial parameters already fit it exactly, and the
+    /// likelihood is unbounded as `sigma_obs` goes to zero, so optimizers
+    /// can fail. Returns the parameters to use for such a series.
+    fn constant_fit(
+        &self,
+        preprocessed: &prep::Preprocessed,
+        init: &InitialParams,
+    ) -> Option<OptimizedParams> {
+        let y = &preprocessed.data.y;
+        let constant = y.windows(2).all(|w| w[0] == w[1]);
+        (constant && matches!(self.opts.growth, GrowthType::Linear | GrowthType::Flat)).then(|| {
+            OptimizedParams {
+                k: init.k,
+                m: init.m,
+                sigma_obs: 1e-9.try_into().expect("1e-9 is positive and finite"),
+                delta: init.delta.clone(),
+                beta: init.beta.clone(),
+                trend: preprocessed
+                    .data
+                    .t
+                    .iter()
+                    .map(|t| init.k * t + init.m)
+                    .collect(),
+            }
+        })
     }
 }
 
@@ -865,8 +928,10 @@ mod test_fit {
     use crate::{
         optimizer::{mock_optimizer::MockOptimizer, InitialParams},
         testdata::{daily_univariate_ts, train_test_splitn},
-        GrowthType, Prophet, ProphetOptions, TrainingData, TrendIndicator,
+        FeaturePrediction, GrowthType, NativeOptimizer, PredictionData, Prophet, ProphetOptions,
+        SampleOpts, TrainingData, TrendIndicator,
     };
+    use itertools::izip;
 
     /// This test is extracted from the `fit_predict` test of the Python Prophet
     /// library. Since we don't want to depend on an optimizer, this just ensures
@@ -955,6 +1020,63 @@ mod test_fit {
                 assert_all_close(&predictions.yhat.upper.unwrap(), &expected);
             }
         }
+    }
+
+    /// MCMC gives about the same point predictions as optimizing, with
+    /// intervals for the trend and components in the history too.
+    #[test]
+    fn fit_mcmc() {
+        let (train, test) = train_test_splitn(daily_univariate_ts(), 30);
+        let opts = ProphetOptions {
+            uncertainty_samples: 200,
+            ..Default::default()
+        };
+        let mut map = Prophet::new(opts.clone(), NativeOptimizer::new());
+        map.fit(train.clone(), Default::default()).unwrap();
+        let mut mcmc = Prophet::new(opts, NativeOptimizer::new());
+        let sample_opts = SampleOpts {
+            warmup: Some(100),
+            samples: Some(100),
+            seed: Some(1),
+            ..Default::default()
+        };
+        mcmc.fit_mcmc(train.clone(), sample_opts).unwrap();
+        assert_eq!(mcmc.samples.as_ref().unwrap().len(), 400);
+
+        let data = PredictionData::new(train.ds.iter().chain(&test.ds).copied().collect());
+        let expected = map.predict(data.clone()).unwrap();
+        let p = mcmc.predict(data).unwrap();
+        let range = train.y.iter().copied().nanmax(true) - train.y.iter().copied().nanmin(true);
+        for (a, b) in p.yhat.point.iter().zip(&expected.yhat.point) {
+            assert!((a - b).abs() < 0.02 * range, "{a} vs {b}");
+        }
+        let within = |f: &FeaturePrediction| {
+            let (lower, upper) = (f.lower.as_ref().unwrap(), f.upper.as_ref().unwrap());
+            izip!(lower, &f.point, upper).all(|(l, x, u)| l <= x && x <= u)
+        };
+        assert!(within(&p.yhat));
+        assert!(within(&p.trend));
+        assert!(within(&p.additive));
+        assert!(p.seasonalities.values().all(within));
+        // Unlike the optimized model's, the trend and components are
+        // uncertain in the history.
+        let width = |f: &FeaturePrediction, i: usize| {
+            f.upper.as_ref().unwrap()[i] - f.lower.as_ref().unwrap()[i]
+        };
+        assert_eq!(width(&expected.trend, 100), 0.0);
+        assert!(width(&p.trend, 100) > 0.0);
+        assert!(width(&p.additive, 100) > 0.0);
+        assert!(expected.additive.lower.is_none());
+
+        // A constant series isn't sampled, as in Prophet.
+        let constant = TrainingData::new(train.ds.clone(), vec![5.0; train.len()]).unwrap();
+        let mut prophet = Prophet::new(Default::default(), NativeOptimizer::new());
+        prophet.fit_mcmc(constant, SampleOpts::default()).unwrap();
+        assert!(prophet.samples.is_none());
+        assert_all_close(
+            &prophet.predict(None).unwrap().yhat.point,
+            &vec![5.0; train.len()],
+        );
     }
 
     // Regression test for https://github.com/grafana/augurs/issues/209.
