@@ -2,7 +2,8 @@
 use std::num::NonZeroU32;
 
 use crate::{
-    positive_float::PositiveFloat, prophet::prep::ONE_DAY_IN_SECONDS_INT, TimestampSeconds,
+    positive_float::PositiveFloat, prophet::prep::ONE_DAY_IN_SECONDS_INT, ProphetOptions,
+    TimestampSeconds,
 };
 
 /// The mode of a seasonality, regressor, or holiday.
@@ -231,6 +232,12 @@ pub struct Regressor {
     pub(crate) mode: FeatureMode,
     pub(crate) prior_scale: Option<PositiveFloat>,
     pub(crate) standardize: Standardize,
+    /// The options of a model to forecast the regressor with, if any.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub(crate) predictor: Option<Box<ProphetOptions>>,
 }
 
 impl Regressor {
@@ -262,6 +269,21 @@ impl Regressor {
     /// Set whether to standardize this regressor.
     pub fn with_standardize(mut self, standardize: Standardize) -> Self {
         self.standardize = standardize;
+        self
+    }
+
+    /// Forecast this regressor with its own Prophet model, as Prophet's
+    /// `regressor_predictor` does, so that predictions don't need its
+    /// future values.
+    ///
+    /// Fitting also fits a model with these options to the regressor's
+    /// values in the training data. Predicting then takes the regressor's
+    /// values after the history from that model's forecast, replacing any
+    /// given, and its uncertainty intervals include the forecast's
+    /// uncertainty. Before the end of the history, values not given come
+    /// from the training data.
+    pub fn with_predictor(mut self, opts: ProphetOptions) -> Self {
+        self.predictor = Some(Box::new(opts));
         self
     }
 }

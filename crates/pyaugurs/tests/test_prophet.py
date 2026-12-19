@@ -158,7 +158,7 @@ class TestProphet:
         model.fit(df)
         pred = model.predict({"ds": df["ds"], "x": df["x"], "weekend": df["weekend"]})
         assert np.abs(pred["yhat"] - df["y"]).mean() < 0.15
-        with pytest.raises(KeyError):
+        with pytest.raises(ValueError, match="Regressor 'x' missing from dataframe"):
             model.predict({"ds": df["ds"], "weekend": df["weekend"]})
 
     def test_logistic_needs_cap(self):

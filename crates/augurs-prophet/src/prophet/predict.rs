@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use augurs_core::FloatIterExt;
 use itertools::{izip, Itertools};
@@ -7,10 +7,10 @@ use statrs::distribution::{ContinuousCDF, Laplace, Normal, Poisson};
 
 use crate::{
     optimizer::{OptimizedParams, Samples},
-    Error, GrowthType, Prophet, TimestampSeconds,
+    Error, GrowthType, PredictionData, Prophet, TimestampSeconds,
 };
 
-use super::prep::{ComponentName, Features, Modes, ProcessedData};
+use super::prep::{ComponentName, FeatureName, Features, Modes, ProcessedData, Scales};
 
 /// The prediction for a feature.
 ///
@@ -478,15 +478,15 @@ impl<O> Prophet<O> {
     /// simulations of the posterior predictive distribution, as Prophet does.
     ///
     /// `draws` are the parameters to simulate from: the fitted ones, or the
-    /// MCMC draws, each simulated `uncertainty_samples / draws.len()` times,
-    /// rounded up. So, as in Prophet, each draw is simulated at least once,
-    /// even with fewer `uncertainty_samples` than draws.
+    /// MCMC draws; see [`Prophet::simulate`]. Each simulation uses the next of
+    /// `regressor_draws`' draws of each regressor forecast by its own model.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn predict_uncertainty(
         &self,
         df: &ProcessedData,
         features: &Features,
         draws: &[OptimizedParams],
+        regressor_draws: &[RegressorDraws],
         changepoints_t: &[f64],
         yhat: &mut FeaturePrediction,
         trend: &mut FeaturePrediction,
@@ -506,7 +506,8 @@ impl<O> Prophet<O> {
         // point prediction. Its quantiles are exact there, where sampling
         // would only estimate them. A width of 1 has infinite quantiles, so
         // then those points are sampled too, giving the extremes of their
-        // samples as Prophet does.
+        // samples as Prophet does. Forecast regressors only vary after the
+        // history too.
         let sampled = if let ([params], true) = (draws, width < 1.0) {
             let noise_scale = *params.sigma_obs * y_scale;
             let z = Normal::standard();
@@ -527,83 +528,22 @@ impl<O> Prophet<O> {
         };
 
         if !sampled.is_empty() {
-            let per_draw = (self.opts.uncertainty_samples as usize).div_ceil(draws.len());
-            let n_samples = per_draw * draws.len();
-            let t_max = df.t.iter().copied().nanmax(true);
-            // A fast, non-cryptographic generator, seeded from the thread's.
-            let mut rng: SmallRng = rand::make_rng();
-            let mut trends = Vec::with_capacity(n_samples);
-            for params in draws {
-                for _ in 0..per_draw {
-                    trends.push(Self::sample_changepoints(
-                        &mut rng,
-                        t_max,
-                        changepoints_t,
-                        params,
-                    ));
-                }
-            }
-            let noises = draws
-                .iter()
-                .map(|p| Normal::new(0.0, *p.sigma_obs).expect("sigma must be non-negative"))
-                .collect_vec();
-            let columns = &features.component_columns;
-            let coefs = draws
-                .iter()
-                .map(|p| {
-                    (
-                        coefficients(&columns.additive, &p.beta, y_scale),
-                        coefficients(&columns.multiplicative, &p.beta, 1.0),
-                    )
-                })
-                .collect_vec();
-            // Hold the samples of one block of points at a time, grouped by
-            // point, rather than every sample of every point.
-            let mut add = vec![0.0; BLOCK];
-            let mut mult = vec![0.0; BLOCK];
-            let mut yhat_samples = vec![0.0; BLOCK * n_samples];
-            let mut trend_samples = vec![0.0; BLOCK * n_samples];
             let mut yhat_bounds = Bounds::new(lower_p, upper_p);
             let mut trend_bounds = Bounds::new(lower_p, upper_p);
-            for block in sampled.chunks(BLOCK) {
-                let t = block.iter().map(|&i| df.t[i]).collect_vec();
-                let cap = df
-                    .cap_scaled
-                    .as_ref()
-                    .map(|cap| block.iter().map(|&i| cap[i]).collect_vec());
-                let floor = block.iter().map(|&i| df.floor[i]).collect_vec();
-                let (add, mult) = (&mut add[..block.len()], &mut mult[..block.len()]);
-                for (s, (sample_changepoints_t, sample_params)) in trends.iter().enumerate() {
-                    // The components are the same in each of a draw's samples.
-                    let d = s / per_draw;
-                    if s % per_draw == 0 {
-                        weighted_sum(&features.features.data, &coefs[d].0, block, add);
-                        weighted_sum(&features.features.data, &coefs[d].1, block, mult);
-                    }
-                    let sample_trend = self.predict_trend(
-                        &t,
-                        &cap,
-                        &floor,
-                        sample_changepoints_t,
-                        sample_params,
-                        y_scale,
-                    )?;
-                    for (j, (trend, mult, add)) in
-                        izip!(sample_trend.point, &*mult, &*add).enumerate()
-                    {
-                        let noise = rng.sample::<f64, _>(noises[d]) * y_scale;
-                        trend_samples[j * n_samples + s] = trend;
-                        yhat_samples[j * n_samples + s] = trend * (1.0 + mult) + add + noise;
-                    }
-                }
-                for (j, &i) in block.iter().enumerate() {
-                    let samples = j * n_samples..(j + 1) * n_samples;
-                    (yhat_lower[i], yhat_upper[i]) =
-                        yhat_bounds.next(&mut yhat_samples[samples.clone()], yhat.point[i]);
+            self.simulate(
+                df,
+                features,
+                draws,
+                regressor_draws,
+                changepoints_t,
+                y_scale,
+                &sampled,
+                |i, yhat_samples, trend_samples| {
+                    (yhat_lower[i], yhat_upper[i]) = yhat_bounds.next(yhat_samples, yhat.point[i]);
                     (trend_lower[i], trend_upper[i]) =
-                        trend_bounds.next(&mut trend_samples[samples], trend.point[i]);
-                }
-            }
+                        trend_bounds.next(trend_samples, trend.point[i]);
+                },
+            )?;
         }
 
         yhat.lower = Some(yhat_lower);
@@ -611,6 +551,264 @@ impl<O> Prophet<O> {
         trend.lower = Some(trend_lower);
         trend.upper = Some(trend_upper);
         Ok(())
+    }
+
+    /// Samples of `yhat` at each of `data`'s dates, in order of date, from
+    /// the posterior predictive distribution, as Prophet's
+    /// `predictive_samples` gives.
+    ///
+    /// Returns the samples, the `s`th sample's value at the `i`th date at
+    /// `s * n + i` for `n` dates, and their number.
+    pub(super) fn predictive_samples(
+        &self,
+        data: PredictionData,
+    ) -> Result<(Vec<f64>, usize), Error> {
+        let (Some(params), Some(changepoints_t), Some(scales)) =
+            (&self.optimized, &self.changepoints_t, &self.scales)
+        else {
+            return Err(Error::ModelNotFit);
+        };
+        let df = self.setup_prediction_data(data, scales)?;
+        let features = self.make_all_features(&df)?;
+        let draws = self.param_draws(params);
+        let n = df.t.len();
+        let n_samples = self.samples_per_draw(draws.len()) * draws.len();
+        let mut out = vec![0.0; n * n_samples];
+        self.simulate(
+            &df,
+            &features,
+            &draws,
+            &[],
+            changepoints_t,
+            scales.y_scale,
+            &(0..n).collect_vec(),
+            |i, yhat_samples, _| {
+                for (s, &v) in yhat_samples.iter().enumerate() {
+                    out[s * n + i] = v;
+                }
+            },
+        )?;
+        Ok((out, n_samples))
+    }
+
+    /// The parameters to simulate from: the MCMC draws, or the fitted ones.
+    pub(super) fn param_draws<'a>(
+        &'a self,
+        params: &'a OptimizedParams,
+    ) -> Cow<'a, [OptimizedParams]> {
+        match &self.samples {
+            Some(samples) if !samples.is_empty() => {
+                Cow::Owned((0..samples.len()).map(|i| samples.draw(i)).collect())
+            }
+            _ => Cow::Borrowed(std::slice::from_ref(params)),
+        }
+    }
+
+    /// How many times to simulate each of `n_draws` parameters: as in
+    /// Prophet, `uncertainty_samples / n_draws`, rounded up, and at least once.
+    fn samples_per_draw(&self, n_draws: usize) -> usize {
+        (self.opts.uncertainty_samples as usize)
+            .div_ceil(n_draws)
+            .max(1)
+    }
+
+    /// Simulate `yhat` and the trend at `rows` of `df` from the posterior
+    /// predictive distribution, calling `sink` with each row and its samples
+    /// of each.
+    ///
+    /// Each of `draws`, the parameters to simulate from, is simulated
+    /// [`Prophet::samples_per_draw`] times. So, as in Prophet, each draw is
+    /// simulated at least once, even with fewer `uncertainty_samples` than
+    /// draws. The `s`th simulation uses the `s`th draw, wrapping around, of
+    /// each of `regressor_draws`.
+    #[allow(clippy::too_many_arguments)]
+    fn simulate(
+        &self,
+        df: &ProcessedData,
+        features: &Features,
+        draws: &[OptimizedParams],
+        regressor_draws: &[RegressorDraws],
+        changepoints_t: &[f64],
+        y_scale: f64,
+        rows: &[usize],
+        mut sink: impl FnMut(usize, &mut [f64], &mut [f64]),
+    ) -> Result<(), Error> {
+        let per_draw = self.samples_per_draw(draws.len());
+        let n_samples = per_draw * draws.len();
+        let t_max = df.t.iter().copied().nanmax(true);
+        // A fast, non-cryptographic generator, seeded from the thread's.
+        let mut rng: SmallRng = rand::make_rng();
+        let mut trends = Vec::with_capacity(n_samples);
+        for params in draws {
+            for _ in 0..per_draw {
+                trends.push(Self::sample_changepoints(
+                    &mut rng,
+                    t_max,
+                    changepoints_t,
+                    params,
+                ));
+            }
+        }
+        let noises = draws
+            .iter()
+            .map(|p| Normal::new(0.0, *p.sigma_obs).expect("sigma must be non-negative"))
+            .collect_vec();
+        let columns = &features.component_columns;
+        let coefs = draws
+            .iter()
+            .map(|p| {
+                (
+                    coefficients(&columns.additive, &p.beta, y_scale),
+                    coefficients(&columns.multiplicative, &p.beta, 1.0),
+                )
+            })
+            .collect_vec();
+        // Each forecast regressor's feature column, and its first row with draws.
+        let regressor_draws = regressor_draws
+            .iter()
+            .map(|r| {
+                let column = features
+                    .features
+                    .names
+                    .iter()
+                    .position(|n| matches!(n, FeatureName::Regressor(name) if *name == r.name))
+                    .expect("each regressor has a feature column");
+                (column, df.t.len() - r.n_rows(), r)
+            })
+            .collect_vec();
+        // Hold the samples of one block of points at a time, grouped by
+        // point, rather than every sample of every point.
+        let mut add = vec![0.0; BLOCK];
+        let mut mult = vec![0.0; BLOCK];
+        let mut sample_add = vec![0.0; BLOCK];
+        let mut sample_mult = vec![0.0; BLOCK];
+        let mut yhat_samples = vec![0.0; BLOCK * n_samples];
+        let mut trend_samples = vec![0.0; BLOCK * n_samples];
+        for block in rows.chunks(BLOCK) {
+            let t = block.iter().map(|&i| df.t[i]).collect_vec();
+            let cap = df
+                .cap_scaled
+                .as_ref()
+                .map(|cap| block.iter().map(|&i| cap[i]).collect_vec());
+            let floor = block.iter().map(|&i| df.floor[i]).collect_vec();
+            let (add, mult) = (&mut add[..block.len()], &mut mult[..block.len()]);
+            for (s, (sample_changepoints_t, sample_params)) in trends.iter().enumerate() {
+                // The components are the same in each of a draw's samples,
+                // apart from the forecast regressors' values.
+                let d = s / per_draw;
+                if s % per_draw == 0 {
+                    weighted_sum(&features.features.data, &coefs[d].0, block, add);
+                    weighted_sum(&features.features.data, &coefs[d].1, block, mult);
+                }
+                let (add, mult) = if regressor_draws.is_empty() {
+                    (&*add, &*mult)
+                } else {
+                    let sample_add = &mut sample_add[..block.len()];
+                    let sample_mult = &mut sample_mult[..block.len()];
+                    sample_add.copy_from_slice(add);
+                    sample_mult.copy_from_slice(mult);
+                    for &(column, first, draws) in &regressor_draws {
+                        let draw = draws.draw(s);
+                        let x = &features.features.data[column];
+                        let (a, m) = (coefs[d].0[column], coefs[d].1[column]);
+                        for (j, &i) in block.iter().enumerate() {
+                            if let Some(r) = i.checked_sub(first) {
+                                let change = draw[r] - x[i];
+                                sample_add[j] += a * change;
+                                sample_mult[j] += m * change;
+                            }
+                        }
+                    }
+                    (&*sample_add, &*sample_mult)
+                };
+                let sample_trend = self.predict_trend(
+                    &t,
+                    &cap,
+                    &floor,
+                    sample_changepoints_t,
+                    sample_params,
+                    y_scale,
+                )?;
+                for (j, (trend, mult, add)) in izip!(sample_trend.point, mult, add).enumerate() {
+                    let noise = rng.sample::<f64, _>(noises[d]) * y_scale;
+                    trend_samples[j * n_samples + s] = trend;
+                    yhat_samples[j * n_samples + s] = trend * (1.0 + mult) + add + noise;
+                }
+            }
+            for (j, &i) in block.iter().enumerate() {
+                let samples = j * n_samples..(j + 1) * n_samples;
+                sink(
+                    i,
+                    &mut yhat_samples[samples.clone()],
+                    &mut trend_samples[samples],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill in the values of the regressors forecast by their own models, as
+    /// Prophet does: after the history, their forecasts, replacing any
+    /// given; up to its end, the training values where none were given.
+    ///
+    /// With `uncertainty`, also returns draws of their values after the
+    /// history, for [`Prophet::predict_uncertainty`].
+    pub(super) fn predict_regressors(
+        &self,
+        data: &mut PredictionData,
+        scales: &Scales,
+        uncertainty: bool,
+    ) -> Result<Vec<RegressorDraws>, Error> {
+        if self.regressor_predictors.is_empty() {
+            return Ok(vec![]);
+        }
+        // The end of the history: its last date with a value.
+        let end = scales.start + scales.t_scale as TimestampSeconds;
+        // The rows after the history, in the order `setup_dataframe` sorts
+        // rows in, which the forecasts are in too.
+        let mut future = (0..data.n).filter(|&i| data.ds[i] > end).collect_vec();
+        future.sort_by_key(|&i| data.ds[i]);
+        let future_data = PredictionData::new(future.iter().map(|&i| data.ds[i]).collect());
+        let mut draws = Vec::new();
+        for (name, model) in &self.regressor_predictors {
+            let scale = &scales.regressors[name];
+            let n = data.n;
+            let x = data
+                .x
+                .entry(name.clone())
+                .or_insert_with(|| vec![f64::NAN; n]);
+            for (x, ds) in x.iter_mut().zip(&data.ds) {
+                if x.is_nan() && *ds <= end {
+                    let history = self.history.as_ref().ok_or(Error::MissingHistory)?;
+                    // As in Prophet, a date that isn't in the history has no value.
+                    let i = history.ds.binary_search(ds).map_err(|_| Error::NaNValue {
+                        column: name.clone(),
+                    })?;
+                    *x = history.regressors[name][i] * scale.std + scale.mu;
+                }
+            }
+            if future.is_empty() {
+                continue;
+            }
+            // The draws come from `predictive_samples`, so the forecast needs
+            // no intervals.
+            let forecast = model.predict_with(Some(future_data.clone()), false)?;
+            for (&i, &v) in future.iter().zip(&forecast.yhat.point) {
+                x[i] = v;
+            }
+            if uncertainty {
+                let (mut values, n_draws) = model.predictive_samples(future_data.clone())?;
+                for v in &mut values {
+                    *v = (*v - scale.mu) / scale.std;
+                }
+                draws.push(RegressorDraws {
+                    name: name.clone(),
+                    values,
+                    n_draws,
+                });
+            }
+        }
+        Ok(draws)
     }
 
     /// Draw the changepoints of one sample of the trend: the fitted ones, then
@@ -684,6 +882,29 @@ impl<O> Prophet<O> {
 
 /// How many points to hold the samples of at once.
 const BLOCK: usize = 1024;
+
+/// Draws of the values of a regressor forecast by its own model, after the
+/// history, standardized as the regressor is.
+pub(super) struct RegressorDraws {
+    name: String,
+    /// The `d`th draw's value at the `r`th row after the history is at
+    /// `d * n_rows + r`.
+    values: Vec<f64>,
+    n_draws: usize,
+}
+
+impl RegressorDraws {
+    /// The number of rows after the history.
+    fn n_rows(&self) -> usize {
+        self.values.len() / self.n_draws
+    }
+
+    /// The `s`th draw, wrapping around.
+    fn draw(&self, s: usize) -> &[f64] {
+        let n_rows = self.n_rows();
+        &self.values[(s % self.n_draws) * n_rows..][..n_rows]
+    }
+}
 
 /// The coefficients of the features in a component: `beta` where `mask` is
 /// set, times `scale`.

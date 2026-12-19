@@ -468,24 +468,28 @@ impl<O> Prophet<O> {
             let col = regressors
                 .get(name)
                 .ok_or(Error::MissingRegressor(name.clone()))?;
-            // If there are 2 or fewer unique values, don't standardize.
+            // As in Prophet, don't standardize with fewer than 2 unique
+            // values, nor by default a binary regressor.
             let mut vals = col.to_vec();
             vals.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             vals.dedup();
+            let standardize = vals.len() >= 2
+                && match regressor.standardize {
+                    Standardize::Auto => !(vals.len() == 2 && vals[0] == 0.0 && vals[1] == 1.0),
+                    Standardize::Yes => true,
+                    Standardize::No => false,
+                };
             let mut regressor_scale = RegressorScale::default();
-            if vals.len() >= 2 {
-                if regressor.standardize == Standardize::Auto {
-                    regressor_scale.standardize =
-                        !(vals.len() == 2 && vals[0] == 0.0 && vals[1] == 1.0);
-                }
-                if regressor_scale.standardize {
-                    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-                    let variance =
-                        vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / vals.len() as f64;
-                    let std = variance.sqrt();
-                    regressor_scale.mu = mean;
-                    regressor_scale.std = std;
-                }
+            if standardize {
+                // Over all the values, with pandas' sample standard deviation.
+                let n = col.len() as f64;
+                let mean = col.iter().sum::<f64>() / n;
+                let variance = col.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+                regressor_scale = RegressorScale {
+                    standardize,
+                    mu: mean,
+                    std: variance.sqrt(),
+                };
             }
             scales.regressors.insert(name.clone(), regressor_scale);
         }
