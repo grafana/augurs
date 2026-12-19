@@ -172,8 +172,13 @@ impl<P: Potential, R: Rng> Warmup<P, R> {
 
 /// Move each chain whose potential over its last `n` warmup iterations is
 /// higher on average than the lowest chain's by more than `margin`, to the
-/// position of that chain, keeping its own adaptation and random numbers.
+/// position of that chain, keeping its own step size and random numbers.
 /// Returns the chains moved.
+///
+/// A moved chain's estimate of the metric starts again, so that it doesn't
+/// include draws from where the chain was. Before the first adaptation
+/// window, at the end of Stan's initial stage of warmup, there are none, but
+/// with less than 150 warmup iterations that stage is shorter.
 ///
 /// A chain can settle in a region of much lower density than the others
 /// find, and stay there: a local mode, or a ridge it can't leave in a
@@ -194,9 +199,10 @@ pub(crate) fn rescue<P: Potential, R: Rng>(
         .filter(|&i| recent[i] - recent[best] > margin)
         .collect();
     for &i in &moved {
-        let nuts = &mut chains[i].nuts;
-        nuts.z.q.copy_from_slice(&q);
-        nuts.update_potential_gradient();
+        let chain = &mut chains[i];
+        chain.nuts.z.q.copy_from_slice(&q);
+        chain.nuts.update_potential_gradient();
+        chain.metric.estimator.restart();
     }
     moved
 }
@@ -994,6 +1000,27 @@ mod test {
         let (moved, means) = run(true);
         assert_eq!(moved, [1]);
         assert!(means.iter().all(|m| (m - 6.0).abs() < 0.5), "{means:?}");
+
+        // With 100 warmup iterations, the first adaptation window starts at
+        // iteration 15, so by iteration 50 each chain's estimate of the metric
+        // has 35 draws. The moved chain's starts again.
+        let settings = Settings {
+            warmup: 100,
+            ..settings
+        };
+        let mut chains: Vec<_> = [6.0, -6.0]
+            .into_iter()
+            .zip(0..)
+            .map(|(x, seed)| {
+                start(potential, StdRng::seed_from_u64(seed), &[x], &settings).unwrap()
+            })
+            .collect();
+        for chain in &mut chains {
+            chain.run(50, &settings).unwrap();
+        }
+        assert_eq!(super::rescue(&mut chains, 25, 20.0), [1]);
+        assert_eq!(chains[0].metric.estimator.n, 35.0);
+        assert_eq!(chains[1].metric.estimator.n, 0.0);
     }
 
     #[test]

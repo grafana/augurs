@@ -72,8 +72,8 @@ impl NativeOptimizer {
 
 /// When sampling the collapsed density, how many warmup iterations every
 /// chain runs before any far behind the best is moved to it, or half the
-/// warmup if that's fewer: the end of Stan's initial stage of warmup, before
-/// the metric is first adapted.
+/// warmup if that's fewer. With at least 150 warmup iterations, that's the
+/// end of Stan's initial stage of warmup, before the metric is first adapted.
 const RESCUE_AT: u32 = 75;
 /// Over how many of those iterations to compare the chains' potentials.
 const RESCUE_TAIL: usize = 25;
