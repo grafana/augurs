@@ -220,6 +220,11 @@ pub(super) struct Features {
 
 impl<O> Prophet<O> {
     pub(super) fn preprocess(&mut self, data: TrainingData) -> Result<Preprocessed, Error> {
+        // As in Prophet, the history's dates are all those given, once each,
+        // including those without a value.
+        let mut history_dates = data.ds.clone();
+        history_dates.sort_unstable();
+        history_dates.dedup();
         let data = data.filter_nans();
         let n = data.ds.len();
         if n != data.y.len() {
@@ -233,9 +238,6 @@ impl<O> Prophet<O> {
         if n < 2 {
             return Err(Error::NotEnoughData);
         }
-
-        let mut history_dates = data.ds.clone();
-        history_dates.sort_unstable();
 
         let (history, scales) = self.setup_dataframe(data, None)?;
         self.scales = Some(scales);

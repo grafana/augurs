@@ -189,6 +189,13 @@ impl<O> Prophet<O> {
         })
     }
 
+    /// The dates of the training data, sorted and each once, including those
+    /// without a value, as in Prophet; `None` if the model hasn't been fit,
+    /// or was loaded without its history.
+    pub fn history_dates(&self) -> Option<&[TimestampSeconds]> {
+        self.history_dates.as_deref()
+    }
+
     /// The MCMC draws, if the model was fit with [`Prophet::fit_mcmc`].
     pub fn samples(&self) -> Option<&Samples> {
         self.samples.as_ref()
@@ -1196,6 +1203,19 @@ mod test_fit {
         let mut prophet = Prophet::new(Default::default(), opt);
         // Should not panic.
         prophet.fit(train.clone(), Default::default()).unwrap();
+    }
+
+    #[test]
+    fn history_dates_include_missing_values() {
+        let (mut train, _) = train_test_splitn(daily_univariate_ts(), 30);
+        let n = train.len();
+        train.y[n - 1] = f64::NAN;
+        let mut prophet = Prophet::new(Default::default(), MockOptimizer::new());
+        prophet.fit(train.clone(), Default::default()).unwrap();
+        // As in Prophet, so a forecast starts after the last date given.
+        let dates = prophet.history_dates().unwrap();
+        assert_eq!(dates.len(), n);
+        assert_eq!(dates.last(), train.ds.last());
     }
 
     #[test]
