@@ -156,6 +156,12 @@ def test_make_future_dataframe_errors():
     for periods in [-1, 1.5]:
         with pytest.raises(ValueError, match="periods must be a non-negative integer."):
             model.make_future_dataframe(periods)
+    # A zero step goes to pandas, which rejects it, as with Prophet.
+    arrays = Prophet().fit({k: v.to_numpy() for k, v in history_with_gap().items()})
+    with pytest.raises(ValueError):
+        arrays.make_future_dataframe(3, freq="0D")
+    with pytest.raises(TypeError, match="make_future_dataframe"):
+        model.make_future_dataframe(1, "D", True, "extra")
     loaded = Prophet.from_json(model.to_json(include_history=False))
     assert loaded.history_dates is None
     with pytest.raises(RuntimeError, match="loaded without its history"):

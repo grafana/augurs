@@ -7,7 +7,8 @@ use numpy::{
 use pyo3::{
     exceptions::{PyImportError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
-    types::{PyBool, PyDict, PyFloat, PyInt, PyTuple, PyType},
+    sync::PyOnceLock,
+    types::{PyBool, PyDict, PyFloat, PyInt, PyString, PyTuple, PyType},
 };
 use serde::{Deserialize, Serialize};
 
@@ -556,7 +557,7 @@ import numpy as np
 
 # pandas frequencies that are a whole number of a numpy unit, which numpy
 # can step through without pandas.
-FIXED = re.compile(r"(\d*)(D|h|min|s)")
+FIXED = re.compile(r"([1-9]\d*)?(D|h|min|s)")
 UNITS = {"D": "D", "h": "h", "min": "m", "s": "s"}
 
 
@@ -607,14 +608,26 @@ def make_future_dataframe(dates, dataframe, periods, freq="D", include_history=T
     return pd.DataFrame({"ds": ds})
 "#;
 
-/// The module of `FUTURE_DATES`.
-fn future_dates(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
-    PyModule::from_code(
-        py,
-        FUTURE_DATES,
-        c"augurs/future_dates.py",
-        c"augurs._future_dates",
-    )
+/// The module of `FUTURE_DATES`, loaded once.
+fn future_dates(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
+    static MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+    MODULE
+        .get_or_try_init(py, || {
+            PyModule::from_code(
+                py,
+                FUTURE_DATES,
+                c"augurs/future_dates.py",
+                c"augurs._future_dates",
+            )
+            .map(Bound::unbind)
+        })
+        .map(|module| module.bind(py))
+}
+
+/// Prophet's default `freq` for `make_future_dataframe`, which can't be
+/// `None`: that infers the frequency.
+fn daily() -> Py<PyAny> {
+    Python::attach(|py| PyString::new(py, "D").into_any().unbind())
 }
 
 /// Python code that teaches the `prophet` package the name of a backend.
@@ -1152,12 +1165,16 @@ impl Prophet {
     ///          DataFrame, and otherwise a dict with a `ds` array.
     /// :raises RuntimeError: if the model hasn't been fitted, or was loaded
     ///                       without its history.
-    #[pyo3(signature = (*args, **kwargs), text_signature = "(self, periods, freq='D', include_history=True)")]
+    #[pyo3(
+        signature = (periods, freq = daily(), include_history = true),
+        text_signature = "(self, periods, freq='D', include_history=True)"
+    )]
     fn make_future_dataframe<'py>(
         &self,
         py: Python<'py>,
-        args: &Bound<'py, PyTuple>,
-        kwargs: Option<&Bound<'py, PyDict>>,
+        periods: Bound<'py, PyAny>,
+        freq: Py<PyAny>,
+        include_history: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let Some(dates) = self.history_dates_array(py)? else {
             return Err(PyRuntimeError::new_err(if self.inner.is_fitted() {
@@ -1166,11 +1183,13 @@ impl Prophet {
                 "Model has not been fit."
             }));
         };
-        let mut all = vec![dates, PyBool::new(py, self.dataframe).to_owned().into_any()];
-        all.extend(args.iter());
-        future_dates(py)?
-            .getattr("make_future_dataframe")?
-            .call(PyTuple::new(py, all)?, kwargs)
+        future_dates(py)?.getattr("make_future_dataframe")?.call1((
+            dates,
+            self.dataframe,
+            periods,
+            freq,
+            include_history,
+        ))
     }
 
     /// Serialize the model, fitted or not, to a JSON string.
