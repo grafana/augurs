@@ -252,8 +252,8 @@ class Prophet:
         self,
         df: pd.DataFrame | Mapping[str, npt.ArrayLike],
         *,
-        algorithm: str = "LBFGS",
-        iter: int = 2000,
+        algorithm: Literal["LBFGS", "Newton", "BFGS"] | None = None,
+        iter: int = 10_000,
         init_alpha: float = 0.001,
         tol_obj: float = 1e-12,
         tol_rel_obj: float = 1e4,
@@ -272,7 +272,10 @@ class Prophet:
         Fit the model to historical data.
 
         Without `mcmc_samples`, this optimizes, with the optimizer options of
-        `optimize_prophet`. With `mcmc_samples`, as in Prophet, it samples
+        `optimize_prophet` but the defaults of Prophet's CmdStanPy backend:
+        Newton for fewer than 100 points and otherwise L-BFGS, `iter=10000`,
+        and Newton again, with a warning, if L-BFGS fails. With
+        `mcmc_samples`, as in Prophet, it samples
         with MCMC instead: `chains` chains, each of `iter_warmup` (by default
         `mcmc_samples // 2`) warmup iterations and `mcmc_samples // 2` draws.
         `seed` makes the draws reproducible, and raising `adapt_delta` or
