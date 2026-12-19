@@ -1187,7 +1187,8 @@ mod test_fit {
         optimizer::{mock_optimizer::MockOptimizer, InitialParams},
         testdata::{daily_univariate_ts, train_test_splitn},
         Error, FeaturePrediction, GrowthType, NativeOptimizer, PredictionData, Prophet,
-        ProphetOptions, Regressor, SampleOpts, TimestampSeconds, TrainingData, TrendIndicator,
+        ProphetOptions, Regressor, SampleOpts, SeasonalityOption, TimestampSeconds, TrainingData,
+        TrendIndicator,
     };
     use itertools::izip;
     use std::collections::HashMap;
@@ -1390,6 +1391,29 @@ mod test_fit {
             hi < 1.1 * lo,
             "the chains' mean sigma_obs differ: {sigma:?}"
         );
+    }
+
+    /// Without features, a logistic trend has no `beta` to integrate out.
+    #[test]
+    fn fit_mcmc_logistic_trend_only() {
+        let train = daily_univariate_ts();
+        let train = train.clone().with_cap(vec![80.0; train.len()]).unwrap();
+        let opts = ProphetOptions {
+            growth: GrowthType::Logistic,
+            yearly_seasonality: SeasonalityOption::Manual(false),
+            weekly_seasonality: SeasonalityOption::Manual(false),
+            daily_seasonality: SeasonalityOption::Manual(false),
+            ..Default::default()
+        };
+        let mut mcmc = Prophet::new(opts, NativeOptimizer::new());
+        let sample_opts = SampleOpts {
+            warmup: Some(20),
+            samples: Some(10),
+            seed: Some(1),
+            ..Default::default()
+        };
+        mcmc.fit_mcmc(train, sample_opts).unwrap();
+        assert_eq!(mcmc.samples.as_ref().unwrap().len(), 40);
     }
 
     // Regression test for https://github.com/grafana/augurs/issues/209.

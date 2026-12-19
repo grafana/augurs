@@ -71,8 +71,9 @@ impl NativeOptimizer {
 }
 
 /// When sampling the collapsed density, how many warmup iterations every
-/// chain runs before any far behind the best is moved to it: the end of
-/// Stan's initial stage of warmup, before the metric is first adapted.
+/// chain runs before any far behind the best is moved to it, or half the
+/// warmup if that's fewer: the end of Stan's initial stage of warmup, before
+/// the metric is first adapted.
 const RESCUE_AT: u32 = 75;
 /// Over how many of those iterations to compare the chains' potentials.
 const RESCUE_TAIL: usize = 25;
@@ -141,10 +142,11 @@ impl Optimizer for NativeOptimizer {
     /// instead: the sampler draws the other parameters from their marginal
     /// posterior, then each draw's `beta` from its normal posterior given
     /// them. A chain can settle in a much poorer mode of the marginal
-    /// posterior early in warmup, so after the first 75 warmup iterations,
-    /// any chain whose log density is far below the best chain's is moved to
-    /// the best chain's position, and a warning is logged if any chain's draws
-    /// still end up far below the best's.
+    /// posterior early in warmup, so after the first 75 warmup iterations, or
+    /// half the warmup if that's fewer, any chain whose log density is far
+    /// below the best chain's is moved to the best chain's position, and a
+    /// warning is logged if any chain's draws still end up far below the
+    /// best's.
     fn sample(
         &self,
         init: &InitialParams,
@@ -511,6 +513,10 @@ impl<'a> Collapsed<'a> {
             _ => return None,
         }
         let additive = feature_columns(data, &data.s_a);
+        if additive.is_empty() {
+            // There's no `beta` to integrate out.
+            return None;
+        }
         let w: Vec<f64> = additive
             .iter()
             .map(|(k, _)| inputs.beta_precision[*k].sqrt().recip())
