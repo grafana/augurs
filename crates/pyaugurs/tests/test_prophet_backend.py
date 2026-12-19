@@ -11,7 +11,7 @@ pd = pytest.importorskip("pandas")
 
 from prophet.diagnostics import cross_validation  # noqa: E402
 
-from augurs import ProphetBackend, register_prophet_backend  # noqa: E402
+from augurs import Prophet, ProphetBackend, register_prophet_backend  # noqa: E402
 from test_prophet import stan_inputs  # noqa: E402
 
 
@@ -108,6 +108,45 @@ def test_short_series_uses_newton():
             backend.fit(init, data)["trend"],
             backend.fit(init, data, algorithm=algorithm)["trend"],
         )
+
+
+def test_prophet_fits_with_the_same_defaults():
+    # augurs.Prophet uses Newton below 100 points too, so it fits this short
+    # series as Prophet does with this backend.
+    df = daily_df(70)
+    stan = augurs_prophet(uncertainty_samples=0).fit(df).predict(df)
+    native = Prophet(uncertainty_samples=0).fit(df).predict(df)
+    np.testing.assert_allclose(native["yhat"], stan["yhat"], atol=1e-6)
+    # Above 100 points it uses L-BFGS, as an explicit algorithm shows.
+    df = daily_df(200)
+    default = Prophet(uncertainty_samples=0).fit(df).predict(df)
+    lbfgs = Prophet(uncertainty_samples=0).fit(df, algorithm="LBFGS").predict(df)
+    np.testing.assert_array_equal(default["yhat"], lbfgs["yhat"])
+    # None, as the stub allows, means the default too.
+    unset = Prophet(uncertainty_samples=0).fit(df, algorithm=None, iter=None).predict(df)
+    np.testing.assert_array_equal(default["yhat"], unset["yhat"])
+
+
+def test_prophet_newton_fallback(caplog):
+    # L-BFGS fails on this almost noiseless series, as on stan_inputs', so
+    # augurs.Prophet falls back to Newton as Prophet does.
+    t = np.linspace(0, 1, 200)
+    noise = np.random.default_rng(0).normal(scale=0.01, size=len(t))
+    y = 0.5 + 0.3 * t + 0.1 * np.sin(2 * np.pi * 20 * t) - 0.05 * np.cos(2 * np.pi * 20 * t) + noise
+    df = pd.DataFrame({"ds": pd.date_range("2020-01-01", periods=len(t), freq="D"), "y": y})
+
+    def model():
+        m = Prophet(uncertainty_samples=0, yearly_seasonality=False, weekly_seasonality=False, n_changepoints=3)
+        return m.add_seasonality("cycle", period=199 / 20, fourier_order=1)
+
+    with caplog.at_level(logging.WARNING, logger="prophet.models"):
+        fitted = model().fit(df)
+    assert "Falling back to Newton" in caplog.text
+    assert np.abs(fitted.predict(df)["yhat"] - y).max() < 0.05
+    # Newton is what it fell back to.
+    np.testing.assert_array_equal(
+        fitted.predict(df)["yhat"], model().fit(df, algorithm="Newton").predict(df)["yhat"]
+    )
 
 
 def test_custom_inits():

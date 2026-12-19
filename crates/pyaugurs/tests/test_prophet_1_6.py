@@ -109,9 +109,7 @@ def regressor_df():
 
 def fit_with_predictor(model, regressor_predictor=True):
     model.add_regressor("reg", regressor_predictor=regressor_predictor)
-    # The same optimizer settings for Prophet and augurs, and their
-    # regressor models, so that only how they use the forecast can differ.
-    return model.fit(regressor_df().iloc[:70], algorithm="LBFGS", iter=10_000)
+    return model.fit(regressor_df().iloc[:70])
 
 
 def prophet_model(**kwargs):

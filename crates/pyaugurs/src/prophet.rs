@@ -136,6 +136,67 @@ fn optimize(
     .map_err(PyRuntimeError::new_err)
 }
 
+/// The native optimizer, with the defaults of Prophet's CmdStanPy backend:
+/// Newton for fewer than 100 points and otherwise L-BFGS, `iter=10000`,
+/// and, with `newton_fallback`, Newton again if L-BFGS fails.
+#[derive(Debug, Clone, Copy)]
+struct ProphetDefaults {
+    newton_fallback: bool,
+}
+
+impl Default for ProphetDefaults {
+    fn default() -> Self {
+        Self {
+            newton_fallback: true,
+        }
+    }
+}
+
+impl Optimizer for ProphetDefaults {
+    fn optimize(
+        &self,
+        init: &InitialParams,
+        data: &Data,
+        opts: &OptimizeOpts,
+    ) -> Result<OptimizedParams, augurs_prophet::optimizer::Error> {
+        let mut opts = opts.clone();
+        opts.algorithm.get_or_insert(if data.T < 100 {
+            Algorithm::Newton
+        } else {
+            Algorithm::Lbfgs
+        });
+        opts.iter.get_or_insert(10_000);
+        match NativeOptimizer::new().optimize(init, data, &opts) {
+            Err(e) if self.newton_fallback && opts.algorithm != Some(Algorithm::Newton) => {
+                Python::attach(|py| {
+                    py.import("logging")?
+                        .call_method1("getLogger", ("prophet.models",))?
+                        .call_method1(
+                            "warning",
+                            (format!(
+                                "Optimization terminated abnormally ({e}). Falling back to Newton."
+                            ),),
+                        )
+                        .map(drop)
+                })
+                .map_err(augurs_prophet::optimizer::Error::custom)?;
+                opts.algorithm = Some(Algorithm::Newton);
+                NativeOptimizer::new().optimize(init, data, &opts)
+            }
+            result => result,
+        }
+    }
+
+    fn sample(
+        &self,
+        init: &InitialParams,
+        data: &Data,
+        opts: &SampleOpts,
+    ) -> Result<Samples, augurs_prophet::optimizer::Error> {
+        NativeOptimizer::new().sample(init, data, opts)
+    }
+}
+
 /// Sample the model's parameters with MCMC.
 fn sample(
     py: Python<'_>,
@@ -206,6 +267,10 @@ fn optimize_opts(func: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Opt
     let mut opts = OptimizeOpts::default();
     for (key, value) in kwargs.into_iter().flatten() {
         let key: String = key.extract()?;
+        // As for `sample_opts`, `None` means the default.
+        if value.is_none() {
+            continue;
+        }
         match key.as_str() {
             "algorithm" => {
                 let algorithm: String = value.extract()?;
@@ -419,30 +484,17 @@ impl ProphetBackend {
             stan_init.clone()
         };
         let (init, data) = stan_inputs(&init, stan_data)?;
-        if !kwargs.contains("algorithm")? {
-            let algorithm = if data.T < 100 { "Newton" } else { "LBFGS" };
-            kwargs.set_item("algorithm", algorithm)?;
-        }
-        if !kwargs.contains("iter")? {
-            kwargs.set_item("iter", 10_000)?;
-        }
-        let mut opts = optimize_opts("fit", Some(&kwargs))?;
-
-        let params = match optimize(py, &init, &data, &opts) {
-            Err(e) if self.newton_fallback && opts.algorithm != Some(Algorithm::Newton) => {
-                py.import("logging")?
-                    .call_method1("getLogger", ("prophet.models",))?
-                    .call_method1(
-                        "warning",
-                        (format!(
-                            "Optimization terminated abnormally ({e}). Falling back to Newton."
-                        ),),
-                    )?;
-                opts.algorithm = Some(Algorithm::Newton);
-                optimize(py, &init, &data, &opts)?
-            }
-            result => result?,
+        let opts = optimize_opts("fit", Some(&kwargs))?;
+        let optimizer = ProphetDefaults {
+            newton_fallback: self.newton_fallback,
         };
+        let params = py
+            .detach(|| {
+                optimizer
+                    .optimize(&init, &data, &opts)
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(PyRuntimeError::new_err)?;
 
         let row = |values: Vec<f64>| Array1::from(values).insert_axis(Axis(0)).to_pyarray(py);
         let out = PyDict::new(py);
@@ -697,7 +749,7 @@ pub fn register_prophet_backend(py: Python<'_>) -> PyResult<()> {
 #[derive(Debug)]
 #[pyclass(module = "augurs")]
 pub struct Prophet {
-    inner: augurs_prophet::Prophet<NativeOptimizer>,
+    inner: augurs_prophet::Prophet<ProphetDefaults>,
     /// Whether `fit` has been called, even if it failed: fitting adds the
     /// automatic seasonalities to the model, so it can only be done once.
     fit_called: bool,
@@ -812,7 +864,7 @@ impl Prophet {
         let mut opts: augurs_prophet::ProphetOptions = o.into();
         opts.holidays = holidays(&holiday_rows, *opts.holidays_prior_scale)?;
         Ok(Self {
-            inner: augurs_prophet::Prophet::new(opts, NativeOptimizer::new()),
+            inner: augurs_prophet::Prophet::new(opts, ProphetDefaults::default()),
             fit_called: false,
             dataframe: false,
             country_holidays: None,
@@ -970,7 +1022,10 @@ impl Prophet {
     /// :param df: the training data: `ds` and `y` columns, `cap` for logistic
     ///            growth, optionally `floor`, and a column for each regressor
     ///            and seasonality condition.
-    /// :param opts: optimizer options, as for `optimize_prophet`; or with
+    /// :param opts: optimizer options, as for `optimize_prophet`, but with the
+    ///              defaults of Prophet's CmdStanPy backend: Newton for fewer
+    ///              than 100 points and otherwise L-BFGS, `iter=10000`, and
+    ///              Newton again if L-BFGS fails; or with
     ///              `mcmc_samples`, sampling options, as in Prophet: `chains`,
     ///              `iter_warmup`, `seed`, `adapt_delta` and `max_treedepth`;
     ///              CmdStanPy's run options, such as `show_progress`, are
