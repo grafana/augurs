@@ -1,6 +1,7 @@
 """Prophet 1.6 behaviour in augurs.Prophet, compared with the `prophet` package."""
 
 import datetime
+import json
 
 import numpy as np
 import pytest
@@ -116,10 +117,8 @@ def fit_with_predictor(model, regressor_predictor=True):
 def prophet_model(**kwargs):
     """Prophet, optimizing with augurs.
 
-    This data's likelihood is flat enough that where optimizers stop varies:
-    Stan's and augurs' fits differ by up to 0.14, and even Prophet's and
-    augurs' with the same optimizer, without a regressor model, by up to 0.04.
-    Mistakes in using the regressor's forecast would differ by more.
+    This data's likelihood is flat enough that Stan's and augurs' optimizers
+    stop up to 0.14 apart, so compare with the same optimizer instead.
     """
     augurs.register_prophet_backend()
     return prophet.Prophet(stan_backend="AUGURS", **kwargs)
@@ -131,7 +130,7 @@ def test_regressor_predictor_matches_prophet():
     # The history and 20 days after it, without the regressor.
     stan = stan_model.predict(stan_model.make_future_dataframe(periods=20))
     native = native_model.predict(native_model.make_future_dataframe(periods=20))
-    assert_matches(native, stan, ["yhat", "trend", "reg", "extra_regressors_additive"], atol=0.05)
+    assert_matches(native, stan, ["yhat", "trend", "reg", "extra_regressors_additive"], atol=1e-3)
     # The regressor's forecast widens the intervals after the history as much.
     width = lambda f: (f["yhat_upper"] - f["yhat_lower"]).to_numpy()[70:]
     np.testing.assert_allclose(width(native), width(stan), rtol=0.15)
@@ -169,7 +168,7 @@ def test_regressor_predictor_options():
     options = {"growth": "flat", "weekly_seasonality": False}
     stan = fit_with_predictor(prophet_model(uncertainty_samples=0), options).predict(future)
     native = fit_with_predictor(Prophet(uncertainty_samples=0), options).predict(future)
-    assert_matches(native, stan, ["yhat", "reg"], atol=0.05)
+    assert_matches(native, stan, ["yhat", "reg"], atol=1e-3)
     # As in Prophet, a false value, an empty dict included, forecasts nothing.
     for model in [prophet_model, Prophet]:
         for value in [False, {}]:
@@ -198,3 +197,20 @@ def test_regressor_predictor_round_trip():
     )
     with pytest.raises(RuntimeError, match="no training history"):
         loaded.predict(future)
+
+
+@pytest.mark.parametrize("standardize", ["auto", True, False])
+def test_regressor_scales_match_prophet(standardize):
+    df = regressor_df().iloc[:70]
+    # A count, with repeated values, and a binary flag.
+    df["count"] = np.random.default_rng(0).poisson(1.0, len(df)).astype(float)
+    df["flag"] = (np.arange(len(df)) % 3 == 0).astype(float)
+    stan, native = prophet.Prophet(uncertainty_samples=0), Prophet(uncertainty_samples=0)
+    for model in [stan, native]:
+        for name in ["count", "flag"]:
+            model.add_regressor(name, standardize=standardize)
+        model.fit(df[["ds", "y", "count", "flag"]])
+    scales = json.loads(native.to_json())["scales"]["regressors"]
+    for name in ["count", "flag"]:
+        assert scales[name]["mu"] == pytest.approx(stan.extra_regressors[name]["mu"]), name
+        assert scales[name]["std"] == pytest.approx(stan.extra_regressors[name]["std"]), name
