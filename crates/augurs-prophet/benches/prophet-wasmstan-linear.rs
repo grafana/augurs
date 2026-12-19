@@ -9,25 +9,17 @@ use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 
 fn fit(c: &mut Criterion) {
     tracing_subscriber::fmt::init();
-    let opts = ProphetOptions {
-        yearly_seasonality: SeasonalityOption::Manual(false),
-        interval_width: 0.8.try_into().unwrap(),
-        uncertainty_samples: 500,
-        ..Default::default()
-    };
+    let opts = ProphetOptions::default()
+        .with_yearly_seasonality(SeasonalityOption::Manual(false))
+        .with_interval_width(0.8.try_into().unwrap())
+        .with_uncertainty_samples(500);
     let model = Prophet::new(opts, WasmstanOptimizer::new());
     let training_data = TrainingData::new(TRAINING_DS.to_vec(), TRAINING_Y.to_vec()).unwrap();
     c.bench_function("fit", |b| {
         b.iter_batched(
             || (model.clone(), training_data.clone()),
             |(mut model, training_data)| {
-                model.fit(
-                    training_data,
-                    OptimizeOpts {
-                        seed: Some(100),
-                        ..Default::default()
-                    },
-                )
+                model.fit(training_data, OptimizeOpts::default().with_seed(100))
             },
             BatchSize::SmallInput,
         );
@@ -35,22 +27,14 @@ fn fit(c: &mut Criterion) {
 }
 
 fn predict(c: &mut Criterion) {
-    let opts = ProphetOptions {
-        yearly_seasonality: SeasonalityOption::Manual(false),
-        interval_width: 0.8.try_into().unwrap(),
-        uncertainty_samples: 500,
-        ..Default::default()
-    };
+    let opts = ProphetOptions::default()
+        .with_yearly_seasonality(SeasonalityOption::Manual(false))
+        .with_interval_width(0.8.try_into().unwrap())
+        .with_uncertainty_samples(500);
     let mut model = Prophet::new(opts, WasmstanOptimizer::new());
     let training_data = TrainingData::new(TRAINING_DS.to_vec(), TRAINING_Y.to_vec()).unwrap();
     model
-        .fit(
-            training_data,
-            OptimizeOpts {
-                seed: Some(100),
-                ..Default::default()
-            },
-        )
+        .fit(training_data, OptimizeOpts::default().with_seed(100))
         .unwrap();
 
     let prediction_data = PredictionData::new(PREDICTION_DS.to_vec());

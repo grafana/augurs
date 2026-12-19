@@ -236,6 +236,7 @@ impl TrainingData {
 /// regressors forecast by their own model (see
 /// [`Regressor::with_predictor`](crate::Regressor::with_predictor)).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct PredictionData {
     /// The number of time points in the prediction data.
     pub n: usize,

@@ -11,6 +11,7 @@ use crate::{Error, FeatureMode, Holiday, PositiveFloat, TimestampSeconds, TrendI
 /// The type of growth to use.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum GrowthType {
     /// Linear growth (default).
     #[default]
@@ -34,6 +35,7 @@ impl From<GrowthType> for TrendIndicator {
 /// Define whether to include a specific seasonality, and how it should be specified.
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum SeasonalityOption {
     /// Automatically determine whether to include this seasonality.
     ///
@@ -58,6 +60,7 @@ pub enum SeasonalityOption {
 /// How to scale the data prior to fitting the model.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Scaling {
     /// Use abs-max scaling (the default).
     #[default]
@@ -140,6 +143,7 @@ impl From<IntervalWidth> for f64 {
 // make it easier for users of the crate...
 /// Optional version of Prophet's options, before applying any defaults.
 #[derive(Default, Debug, Clone)]
+#[non_exhaustive]
 pub struct OptProphetOptions {
     /// The type of growth (trend) to use.
     pub growth: Option<GrowthType>,
@@ -277,7 +281,22 @@ impl From<OptProphetOptions> for ProphetOptions {
 }
 
 /// Options for Prophet, after applying defaults.
+///
+/// Build them from the defaults with the `with_*` methods. A setter for an
+/// optional field takes the value itself:
+///
+/// ```
+/// use augurs_prophet::{FeatureMode, GrowthType, ProphetOptions};
+///
+/// let opts = ProphetOptions::default()
+///     .with_growth(GrowthType::Logistic)
+///     .with_n_changepoints(10)
+///     .with_holidays_mode(FeatureMode::Multiplicative);
+/// assert_eq!(opts.n_changepoints, 10);
+/// assert_eq!(opts.holidays_mode, Some(FeatureMode::Multiplicative));
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProphetOptions {
     /// The type of growth (trend) to use.
@@ -428,3 +447,24 @@ impl Default for ProphetOptions {
         }
     }
 }
+
+setters!(ProphetOptions {
+    with_growth(growth: GrowthType),
+    with_changepoints(changepoints: Vec<TimestampSeconds>),
+    with_n_changepoints(n_changepoints: u32),
+    with_changepoint_range(changepoint_range: PositiveFloat),
+    with_changepoint_window(changepoint_window: (TimestampSeconds, TimestampSeconds)),
+    with_yearly_seasonality(yearly_seasonality: SeasonalityOption),
+    with_weekly_seasonality(weekly_seasonality: SeasonalityOption),
+    with_daily_seasonality(daily_seasonality: SeasonalityOption),
+    with_seasonality_mode(seasonality_mode: FeatureMode),
+    with_seasonality_prior_scale(seasonality_prior_scale: PositiveFloat),
+    with_changepoint_prior_scale(changepoint_prior_scale: PositiveFloat),
+    with_estimation(estimation: EstimationMode),
+    with_interval_width(interval_width: IntervalWidth),
+    with_uncertainty_samples(uncertainty_samples: u32),
+    with_scaling(scaling: Scaling),
+    with_holidays(holidays: HashMap<String, Holiday>),
+    with_holidays_prior_scale(holidays_prior_scale: PositiveFloat),
+    with_holidays_mode(holidays_mode: FeatureMode),
+});

@@ -9,6 +9,7 @@ use crate::{
 /// The mode of a seasonality, regressor, or holiday.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum FeatureMode {
     /// Additive mode.
     #[default]
@@ -170,6 +171,7 @@ fn floor_day(ds: TimestampSeconds, offset: i32) -> TimestampSeconds {
 /// Whether or not to standardize a regressor.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Standardize {
     /// Automatically determine whether to standardize.
     ///
@@ -263,6 +265,12 @@ impl Regressor {
     /// configured on the Prophet model as their prior scale.
     pub fn with_prior_scale(mut self, prior_scale: PositiveFloat) -> Self {
         self.prior_scale = Some(prior_scale);
+        self
+    }
+
+    /// Set whether the regressor is additive or multiplicative.
+    pub fn with_mode(mut self, mode: FeatureMode) -> Self {
+        self.mode = mode;
         self
     }
 

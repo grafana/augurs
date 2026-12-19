@@ -189,7 +189,11 @@ impl fmt::Display for Algorithm {
 }
 
 /// Arguments for optimization.
+///
+/// Options left as `None` take the optimizer's defaults. Set them with the
+/// `with_*` methods, such as `OptimizeOpts::default().with_iter(10_000)`.
 #[derive(Default, Debug, Clone)]
+#[non_exhaustive]
 pub struct OptimizeOpts {
     /// Algorithm to use.
     pub algorithm: Option<Algorithm>,
@@ -224,8 +228,10 @@ pub struct OptimizeOpts {
 
 /// Arguments for MCMC sampling, with the No-U-Turn sampler.
 ///
-/// Options left as `None` take CmdStan's defaults.
+/// Options left as `None` take CmdStan's defaults. Set them with the `with_*`
+/// methods, such as `SampleOpts::default().with_chains(2)`.
 #[derive(Default, Debug, Clone)]
+#[non_exhaustive]
 pub struct SampleOpts {
     /// The number of chains. Defaults to 4.
     pub chains: Option<u32>,
@@ -252,10 +258,36 @@ pub struct SampleOpts {
     pub max_treedepth: Option<u32>,
 }
 
+setters!(OptimizeOpts {
+    with_algorithm(algorithm: Algorithm),
+    with_seed(seed: u32),
+    with_chain(chain: u32),
+    with_init_alpha(init_alpha: f64),
+    with_tol_obj(tol_obj: f64),
+    with_tol_rel_obj(tol_rel_obj: f64),
+    with_tol_grad(tol_grad: f64),
+    with_tol_rel_grad(tol_rel_grad: f64),
+    with_tol_param(tol_param: f64),
+    with_history_size(history_size: u32),
+    with_iter(iter: u32),
+    with_jacobian(jacobian: bool),
+    with_refresh(refresh: u32),
+});
+
+setters!(SampleOpts {
+    with_chains(chains: u32),
+    with_warmup(warmup: u32),
+    with_samples(samples: u32),
+    with_seed(seed: u64),
+    with_adapt_delta(adapt_delta: f64),
+    with_max_treedepth(max_treedepth: u32),
+});
+
 /// Draws from the posterior distribution of the parameters, from MCMC sampling.
 ///
 /// Each field holds one value per draw, from every chain in turn.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Samples {
     /// Base trend growth rate.

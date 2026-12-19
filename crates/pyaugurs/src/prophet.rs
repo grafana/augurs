@@ -315,12 +315,10 @@ fn sample_opts<'py>(
     samples: u32,
     kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<(SampleOpts, Kwargs<'py>)> {
-    let mut opts = SampleOpts {
-        chains: Some(4),
-        warmup: Some(samples / 2),
-        samples: Some(samples / 2),
-        ..Default::default()
-    };
+    let mut opts = SampleOpts::default()
+        .with_chains(4)
+        .with_warmup(samples / 2)
+        .with_samples(samples / 2);
     let mut rest = Vec::new();
     for (key, value) in kwargs.into_iter().flatten() {
         let key: String = key.extract()?;
@@ -991,11 +989,9 @@ impl Prophet {
                 other => return Err(invalid("standardize", other, "'auto', True or False")),
             },
         };
-        let mut regressor = match mode {
-            FeatureMode::Additive => Regressor::additive(),
-            FeatureMode::Multiplicative => Regressor::multiplicative(),
-        }
-        .with_standardize(standardize);
+        let mut regressor = Regressor::default()
+            .with_mode(mode)
+            .with_standardize(standardize);
         if let Some(prior_scale) = prior_scale {
             regressor = regressor.with_prior_scale(positive(prior_scale)?);
         }

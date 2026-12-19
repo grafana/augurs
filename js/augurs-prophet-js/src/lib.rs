@@ -156,12 +156,10 @@ impl Prophet {
         let data = data.try_into()?;
         if self.mcmc_samples > 0 {
             // As in Prophet: 4 chains, each with half the samples as warmup.
-            let half = Some(self.mcmc_samples / 2);
-            let opts = augurs_prophet::SampleOpts {
-                warmup: half,
-                samples: half,
-                ..Default::default()
-            };
+            let half = self.mcmc_samples / 2;
+            let opts = augurs_prophet::SampleOpts::default()
+                .with_warmup(half)
+                .with_samples(half);
             return Ok(self.inner.fit_mcmc(data, opts)?);
         }
         Ok(self
@@ -416,21 +414,21 @@ impl From<&augurs_prophet::optimizer::OptimizeOpts> for OptimizeOptions {
 
 impl From<OptimizeOptions> for augurs_prophet::optimizer::OptimizeOpts {
     fn from(opts: OptimizeOptions) -> Self {
-        Self {
-            algorithm: opts.algorithm.map(Into::into),
-            seed: opts.seed,
-            chain: opts.chain,
-            init_alpha: opts.init_alpha,
-            tol_obj: opts.tol_obj,
-            tol_rel_obj: opts.tol_rel_obj,
-            tol_grad: opts.tol_grad,
-            tol_rel_grad: opts.tol_rel_grad,
-            tol_param: opts.tol_param,
-            history_size: opts.history_size,
-            iter: opts.iter,
-            jacobian: opts.jacobian,
-            refresh: opts.refresh,
-        }
+        let mut o = Self::default();
+        o.algorithm = opts.algorithm.map(Into::into);
+        o.seed = opts.seed;
+        o.chain = opts.chain;
+        o.init_alpha = opts.init_alpha;
+        o.tol_obj = opts.tol_obj;
+        o.tol_rel_obj = opts.tol_rel_obj;
+        o.tol_grad = opts.tol_grad;
+        o.tol_rel_grad = opts.tol_rel_grad;
+        o.tol_param = opts.tol_param;
+        o.history_size = opts.history_size;
+        o.iter = opts.iter;
+        o.jacobian = opts.jacobian;
+        o.refresh = opts.refresh;
+        o
     }
 }
 
@@ -1285,48 +1283,47 @@ impl TryFrom<Options> for (Arc<dyn Optimizer>, augurs_prophet::OptProphetOptions
                 };
                 Arc::new(JsOptimizer { func: val.into() })
             };
-        let opts = augurs_prophet::OptProphetOptions {
-            growth: value.growth.map(Into::into),
-            changepoints: value.changepoints,
-            n_changepoints: value.n_changepoints,
-            changepoint_range: value.changepoint_range.map(TryInto::try_into).transpose()?,
-            changepoint_window: value.changepoint_window,
-            yearly_seasonality: value
-                .yearly_seasonality
-                .map(TryInto::try_into)
-                .transpose()?,
-            weekly_seasonality: value
-                .weekly_seasonality
-                .map(TryInto::try_into)
-                .transpose()?,
-            daily_seasonality: value.daily_seasonality.map(TryInto::try_into).transpose()?,
-            seasonality_mode: value.seasonality_mode.map(Into::into),
-            seasonality_prior_scale: value
-                .seasonality_prior_scale
-                .map(TryInto::try_into)
-                .transpose()?,
-            changepoint_prior_scale: value
-                .changepoint_prior_scale
-                .map(TryInto::try_into)
-                .transpose()?,
-            estimation: value.estimation.map(Into::into),
-            interval_width: value.interval_width.map(TryInto::try_into).transpose()?,
-            uncertainty_samples: value.uncertainty_samples,
-            scaling: value.scaling.map(Into::into),
-            holidays: value
-                .holidays
-                .map(|x| {
-                    x.into_iter()
-                        .map(|(k, v)| Ok((k, v.try_into()?)))
-                        .collect::<Result<_, JsError>>()
-                })
-                .transpose()?,
-            holidays_prior_scale: value
-                .holidays_prior_scale
-                .map(TryInto::try_into)
-                .transpose()?,
-            holidays_mode: value.holidays_mode.map(TryInto::try_into).transpose()?,
-        };
+        let mut opts = augurs_prophet::OptProphetOptions::default();
+        opts.growth = value.growth.map(Into::into);
+        opts.changepoints = value.changepoints;
+        opts.n_changepoints = value.n_changepoints;
+        opts.changepoint_range = value.changepoint_range.map(TryInto::try_into).transpose()?;
+        opts.changepoint_window = value.changepoint_window;
+        opts.yearly_seasonality = value
+            .yearly_seasonality
+            .map(TryInto::try_into)
+            .transpose()?;
+        opts.weekly_seasonality = value
+            .weekly_seasonality
+            .map(TryInto::try_into)
+            .transpose()?;
+        opts.daily_seasonality = value.daily_seasonality.map(TryInto::try_into).transpose()?;
+        opts.seasonality_mode = value.seasonality_mode.map(Into::into);
+        opts.seasonality_prior_scale = value
+            .seasonality_prior_scale
+            .map(TryInto::try_into)
+            .transpose()?;
+        opts.changepoint_prior_scale = value
+            .changepoint_prior_scale
+            .map(TryInto::try_into)
+            .transpose()?;
+        opts.estimation = value.estimation.map(Into::into);
+        opts.interval_width = value.interval_width.map(TryInto::try_into).transpose()?;
+        opts.uncertainty_samples = value.uncertainty_samples;
+        opts.scaling = value.scaling.map(Into::into);
+        opts.holidays = value
+            .holidays
+            .map(|x| {
+                x.into_iter()
+                    .map(|(k, v)| Ok((k, v.try_into()?)))
+                    .collect::<Result<_, JsError>>()
+            })
+            .transpose()?;
+        opts.holidays_prior_scale = value
+            .holidays_prior_scale
+            .map(TryInto::try_into)
+            .transpose()?;
+        opts.holidays_mode = value.holidays_mode.map(TryInto::try_into).transpose()?;
         Ok((optimizer, opts))
     }
 }

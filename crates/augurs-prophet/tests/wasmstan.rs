@@ -19,13 +19,7 @@ fn wasmstan() {
     let training_data = TrainingData::new(TRAINING_DS.to_vec(), TRAINING_Y.to_vec()).unwrap();
     tracing::info!("fitting");
     prophet
-        .fit(
-            training_data,
-            OptimizeOpts {
-                seed: Some(100),
-                ..Default::default()
-            },
-        )
+        .fit(training_data, OptimizeOpts::default().with_seed(100))
         .unwrap();
     let prediction_data = PredictionData::new(PREDICTION_DS.to_vec());
     tracing::info!("predicting");
@@ -47,13 +41,7 @@ fn wasmstan_nans() {
     let training_data = TrainingData::new(TRAINING_DS.to_vec(), y).unwrap();
     tracing::info!("fitting");
     prophet
-        .fit(
-            training_data,
-            OptimizeOpts {
-                seed: Some(100),
-                ..Default::default()
-            },
-        )
+        .fit(training_data, OptimizeOpts::default().with_seed(100))
         .unwrap();
     let prediction_data = PredictionData::new(PREDICTION_DS.to_vec());
     tracing::info!("predicting");
@@ -142,20 +130,14 @@ fn native_matches_wasmstan_linear() {
 
 #[test]
 fn native_matches_wasmstan_multiplicative() {
-    let opts = ProphetOptions {
-        seasonality_mode: FeatureMode::Multiplicative,
-        ..Default::default()
-    };
+    let opts = ProphetOptions::default().with_seasonality_mode(FeatureMode::Multiplicative);
     let (n, w) = fit_both(opts, &[], training_data(), prediction_data());
     assert_matches("multiplicative", &n, &w, TOL);
 }
 
 #[test]
 fn native_matches_wasmstan_logistic() {
-    let opts = ProphetOptions {
-        growth: GrowthType::Logistic,
-        ..Default::default()
-    };
+    let opts = ProphetOptions::default().with_growth(GrowthType::Logistic);
     let train = training_data()
         .with_cap(vec![1.0; TRAINING_DS.len()])
         .unwrap();
@@ -168,10 +150,7 @@ fn native_matches_wasmstan_logistic() {
 
 #[test]
 fn native_matches_wasmstan_flat() {
-    let opts = ProphetOptions {
-        growth: GrowthType::Flat,
-        ..Default::default()
-    };
+    let opts = ProphetOptions::default().with_growth(GrowthType::Flat);
     let (n, w) = fit_both(opts, &[], training_data(), prediction_data());
     assert_matches("flat", &n, &w, TOL);
 }

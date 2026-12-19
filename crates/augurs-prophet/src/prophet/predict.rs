@@ -68,6 +68,7 @@ pub(super) struct FeaturePredictions {
 /// model did not use them (e.g. the model was not configured to use
 /// logistic trend).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Predictions {
     /// The timestamps of the forecasts.
     pub ds: Vec<TimestampSeconds>,
