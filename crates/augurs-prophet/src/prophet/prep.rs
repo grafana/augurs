@@ -514,6 +514,21 @@ impl<O> Prophet<O> {
         }
     }
 
+    /// Whether the history spans at least two periods of every seasonality,
+    /// as Prophet requires before turning on a seasonality left to `auto`.
+    ///
+    /// Over a shorter span a seasonality's terms resemble the trend and each
+    /// other, so the data barely determine some combinations of their
+    /// coefficients, and the objective's exact optimum can balance large
+    /// coefficients against each other there, which then forecast badly.
+    pub(super) fn spans_two_periods(&self, history: &ProcessedData) -> bool {
+        let (Some(first), Some(last)) = (history.ds.first(), history.ds.last()) else {
+            return false;
+        };
+        let days = (last - first) as f64 / ONE_DAY_IN_SECONDS;
+        self.seasonalities.values().all(|s| days >= 2.0 * *s.period)
+    }
+
     /// Setup seasonalities that were configured to be automatically determined.
     ///
     /// Turns on yearly seasonality if there is >=2 years of history, with an

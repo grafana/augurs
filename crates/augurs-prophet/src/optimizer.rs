@@ -224,6 +224,15 @@ pub struct OptimizeOpts {
     pub jacobian: Option<bool>,
     /// How frequently to emit convergence statistics, in number of iterations.
     pub refresh: Option<u32>,
+    /// Whether, with a logistic trend and only additive features, L-BFGS may
+    /// set the features' coefficients (`beta`) to their optimum given the
+    /// other parameters at each step, instead of optimizing them along with
+    /// the rest as Stan does. Only [`NativeOptimizer`](crate::NativeOptimizer)
+    /// uses this; it defaults to `false`.
+    ///
+    /// [`Prophet::fit`](crate::Prophet::fit) sets it, if it's `None`, to
+    /// whether the history spans at least two periods of every seasonality.
+    pub solve_beta: Option<bool>,
 }
 
 /// Arguments for MCMC sampling, with the No-U-Turn sampler.
@@ -272,6 +281,7 @@ setters!(OptimizeOpts {
     with_iter(iter: u32),
     with_jacobian(jacobian: bool),
     with_refresh(refresh: u32),
+    with_solve_beta(solve_beta: bool),
 });
 
 setters!(SampleOpts {
@@ -500,7 +510,7 @@ pub(crate) mod mock_optimizer {
     pub(crate) struct OptimizeCall {
         pub init: InitialParams,
         pub data: Data,
-        pub _opts: OptimizeOpts,
+        pub opts: OptimizeOpts,
     }
 
     /// A mock optimizer that records the optimization call.
@@ -539,7 +549,7 @@ pub(crate) mod mock_optimizer {
             *self.call.borrow_mut() = Some(OptimizeCall {
                 init: init.clone(),
                 data: data.clone(),
-                _opts: opts.clone(),
+                opts: opts.clone(),
             });
             Ok(OptimizedParams {
                 k: init.k,

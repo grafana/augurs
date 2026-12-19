@@ -37,6 +37,15 @@ use crate::{
 /// The L-BFGS (the default) and Newton algorithms are implemented, ported
 /// from Stan. If BFGS is requested a warning is logged and L-BFGS is used.
 ///
+/// With [`OptimizeOpts::solve_beta`], a logistic trend and only additive
+/// features, L-BFGS doesn't optimize the features' coefficients (`beta`)
+/// itself: each evaluation sets them to their optimum given the other
+/// parameters, which is a small linear solve. On long series that needs
+/// several times fewer iterations, where Stan often stops at its iteration
+/// limit, but L-BFGS then takes different steps from Stan's, and the initial
+/// `beta` isn't used. [`Prophet::fit`](crate::Prophet::fit) turns it on when
+/// the history spans at least two periods of every seasonality.
+///
 /// Results match Stan's closely but not exactly. L-BFGS amplifies rounding
 /// differences on Prophet's objective, whose Laplace prior on the changepoints
 /// is not smooth, so even different builds of Stan disagree slightly about
@@ -95,11 +104,28 @@ impl Optimizer for NativeOptimizer {
         let x0 = initial_point(init, &model.inputs)?;
 
         let settings = Settings::new(opts);
-        let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
-        let x = if opts.algorithm == Some(Algorithm::Newton) {
-            newton(&mut func, x0, settings.max_iter)?
+        let use_newton = opts.algorithm == Some(Algorithm::Newton);
+        // Newton, which Prophet uses for short series, already converges.
+        let profile = if opts.solve_beta == Some(true) && !use_newton {
+            Collapsed::new(data, &model)
         } else {
-            minimize(&mut func, x0, &settings)?
+            None
+        };
+        let x = match profile {
+            Some(mut profile) => {
+                profile.marginal = false;
+                let mut func = |x: &[f64], g: &mut [f64]| profile.eval(x, g);
+                let z = minimize(&mut func, profile_point(&x0, &model.inputs), &settings)?;
+                profile.with_beta_hat(&z)
+            }
+            None => {
+                let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
+                if use_newton {
+                    newton(&mut func, x0, settings.max_iter)?
+                } else {
+                    minimize(&mut func, x0, &settings)?
+                }
+            }
         };
 
         let model = model.inputs;
@@ -358,6 +384,13 @@ fn feature_columns(data: &Data, indicators: &[i32]) -> Vec<(usize, Vec<f64>)> {
         .collect()
 }
 
+/// The parameters of a [`Collapsed`] density at the full parameters `x`:
+/// `x` without `beta`.
+fn profile_point(x: &[f64], inputs: &Inputs<'_>) -> Vec<f64> {
+    let trend = DELTA + inputs.n_changepoints;
+    [&x[..trend], &x[x.len() - 1..]].concat()
+}
+
 /// The parameter vector for `init`.
 fn initial_point(init: &InitialParams, inputs: &Inputs<'_>) -> Result<Vec<f64>, Error> {
     if init.delta.len() != inputs.n_changepoints || init.beta.len() != inputs.n_regressors {
@@ -508,6 +541,9 @@ struct Collapsed<'a> {
     /// Scratch space: the derivative of the trend at each point with respect
     /// to the argument of its inverse logit.
     dtrend: Vec<f64>,
+    /// Whether `beta` is integrated out, for sampling, or else set to its
+    /// conditional mode, for optimizing.
+    marginal: bool,
 }
 
 impl<'a> Collapsed<'a> {
@@ -557,6 +593,7 @@ impl<'a> Collapsed<'a> {
             additive,
             resid: vec![0.0; n],
             dtrend: vec![0.0; n],
+            marginal: true,
         })
     }
 
@@ -572,7 +609,7 @@ impl<'a> Collapsed<'a> {
     /// out of those.
     fn start(&self, x0: &[f64]) -> Vec<f64> {
         let log_sigma = DELTA + self.inputs.n_changepoints;
-        let mut start = [&x0[..log_sigma], &x0[x0.len() - 1..]].concat();
+        let mut start = profile_point(x0, &self.inputs);
         let fitted = [K, M, log_sigma];
         let (mut density, mut x) = (self.clone(), start.clone());
         let mut grad = vec![0.0; x.len()];
@@ -650,7 +687,9 @@ impl<'a> Collapsed<'a> {
     }
 
     /// The negative log density (up to a constant) at
-    /// `x = [k, m, delta, log(sigma_obs)]`, writing its gradient into `grad`.
+    /// `x = [k, m, delta, log(sigma_obs)]`, writing its gradient into `grad`:
+    /// with `beta` integrated out if `marginal`, or else at its conditional
+    /// mode, so the same as [`Model::eval`] there.
     fn eval(&mut self, x: &[f64], grad: &mut [f64]) -> Option<f64> {
         let p = self.unpack(x);
         let sigma2 = (2.0 * p.log_sigma).exp();
@@ -694,10 +733,12 @@ impl<'a> Collapsed<'a> {
         let jacobian = if inputs.jacobian { 1.0 } else { 0.0 };
         f += n * p.log_sigma + rss / (2.0 * sigma2) - jacobian * p.log_sigma;
         let mut grad_log_sigma = n + 4.0 * sigma2 - rss / sigma2 - jacobian;
-        // And log(det(H)) / 2, up to a constant.
-        for l in &self.lambda {
-            f += 0.5 * (l / sigma2).ln_1p();
-            grad_log_sigma -= l / (l + sigma2);
+        if self.marginal {
+            // And log(det(H)) / 2, up to a constant.
+            for l in &self.lambda {
+                f += 0.5 * (l / sigma2).ln_1p();
+                grad_log_sigma -= l / (l + sigma2);
+            }
         }
         grad[DELTA + n_changepoints] = grad_log_sigma;
 
@@ -728,12 +769,31 @@ impl<'a> Collapsed<'a> {
         for ((k, _), b) in self.additive.iter().zip(self.beta(&z)) {
             beta[*k] = b;
         }
+        self.with_beta(x, beta)
+    }
+
+    /// Every parameter: those in `x = [k, m, delta, log(sigma_obs)]`, and
+    /// `beta` at its conditional mode given them, which for features that are
+    /// all zero is their prior's, zero.
+    fn with_beta_hat(&mut self, x: &[f64]) -> Vec<f64> {
+        let p = self.unpack(x);
+        let sigma2 = (2.0 * p.log_sigma).exp();
+        let (c, _) = self.conditional_mean(&p, sigma2);
+        let mut beta = vec![0.0; self.inputs.n_regressors];
+        for ((k, _), b) in self.additive.iter().zip(self.beta(&c)) {
+            beta[*k] = b;
+        }
+        self.with_beta(x, beta)
+    }
+
+    /// The parameters in `x = [k, m, delta, log(sigma_obs)]`, with `beta`.
+    fn with_beta(&self, x: &[f64], beta: Vec<f64>) -> Vec<f64> {
         let trend = DELTA + self.inputs.n_changepoints;
-        let mut draw = Vec::with_capacity(self.inputs.n_params());
-        draw.extend_from_slice(&x[..trend]);
-        draw.extend(beta);
-        draw.push(x[trend]);
-        draw
+        let mut all = Vec::with_capacity(self.inputs.n_params());
+        all.extend_from_slice(&x[..trend]);
+        all.extend(beta);
+        all.push(x[trend]);
+        all
     }
 }
 
@@ -2451,6 +2511,24 @@ mod test {
             let log_det = 2.0 * h.cholesky().unwrap().l().diagonal().map(f64::ln).sum();
             assert_approx_eq!(f, f_joint + 0.5 * (log_det - log_det_prior), 1e-9);
 
+            // Without integrating `beta` out, the density is the joint density
+            // at `beta_hat`, and so is its gradient with respect to the rest.
+            collapsed.marginal = false;
+            let mut profile_grad = vec![0.0; x.len()];
+            assert_approx_eq!(
+                collapsed.eval(&x, &mut profile_grad).unwrap(),
+                f_joint,
+                1e-9
+            );
+            let joint_rest = [&joint_grad[..5], &joint_grad[9..]].concat();
+            for (i, (a, b)) in profile_grad.iter().zip(&joint_rest).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-9 * b.abs().max(1.0),
+                    "param {i}: {a} vs {b}"
+                );
+            }
+            collapsed.marginal = true;
+
             let mut scratch = vec![0.0; x.len()];
             for i in 0..x.len() {
                 let step = 1e-6;
@@ -2586,6 +2664,58 @@ mod test {
         for (chain, k) in draws.k.chunks(100).enumerate() {
             let mean = k.iter().sum::<f64>() / 100.0;
             assert!((mean - 6.0).abs() < 0.5, "chain {chain}'s mean k is {mean}");
+        }
+    }
+
+    /// With `solve_beta`, L-BFGS with a logistic trend and only additive
+    /// features leaves `beta` at its optimum given the other parameters; other
+    /// fits ignore it.
+    #[test]
+    fn optimize_solving_for_beta() {
+        let init = |data: &Data| InitialParams {
+            k: 0.8,
+            m: 0.2,
+            delta: vec![0.0; 3],
+            beta: vec![0.0; data.K as usize],
+            sigma_obs: pf(1.0),
+        };
+        let fit = |data: &Data, opts: &OptimizeOpts| {
+            NativeOptimizer::new()
+                .optimize(&init(data), data, opts)
+                .unwrap()
+        };
+        let solving = OptimizeOpts::default().with_solve_beta(true);
+        for (trend, multiplicative, algorithm) in [
+            (TrendIndicator::Linear, false, Algorithm::Lbfgs),
+            (TrendIndicator::Logistic, true, Algorithm::Lbfgs),
+            (TrendIndicator::Logistic, false, Algorithm::Newton),
+        ] {
+            let data = data(trend, multiplicative);
+            let solved = fit(&data, &solving.clone().with_algorithm(algorithm));
+            let joint = fit(&data, &OptimizeOpts::default().with_algorithm(algorithm));
+            assert_eq!(
+                solved.beta, joint.beta,
+                "{trend:?}, {multiplicative}, {algorithm}"
+            );
+        }
+
+        let data = data(TrendIndicator::Logistic, false);
+        let solved = fit(&data, &solving);
+        assert_ne!(solved.beta, fit(&data, &OptimizeOpts::default()).beta);
+        let x = [
+            &[solved.k, solved.m][..],
+            &solved.delta,
+            &solved.beta,
+            &[f64::from(solved.sigma_obs).ln()],
+        ]
+        .concat();
+        let mut grad = vec![0.0; x.len()];
+        Model::new(&data, false)
+            .unwrap()
+            .eval(&x, &mut grad)
+            .unwrap();
+        for (i, g) in grad[5..9].iter().enumerate() {
+            assert!(g.abs() < 1e-9, "d/d beta[{i}] = {g}");
         }
     }
 

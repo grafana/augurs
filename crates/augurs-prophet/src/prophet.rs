@@ -474,6 +474,9 @@ impl<O: Optimizer> Prophet<O> {
             let use_jacobian = self.opts.estimation == EstimationMode::Map;
             opts.jacobian = Some(use_jacobian);
         }
+        if opts.solve_beta.is_none() {
+            opts.solve_beta = Some(self.spans_two_periods(&preprocessed.history));
+        }
         let optimized = match self.constant_fit(&preprocessed, &init) {
             Some(params) => params,
             None => self
@@ -1184,7 +1187,7 @@ mod test_fit {
     use itertools::Itertools;
 
     use crate::{
-        optimizer::{mock_optimizer::MockOptimizer, InitialParams},
+        optimizer::{mock_optimizer::MockOptimizer, InitialParams, OptimizeOpts},
         testdata::{daily_univariate_ts, train_test_splitn},
         Error, FeaturePrediction, GrowthType, NativeOptimizer, PredictionData, Prophet,
         ProphetOptions, Regressor, SampleOpts, SeasonalityOption, TimestampSeconds, TrainingData,
@@ -1192,6 +1195,34 @@ mod test_fit {
     };
     use itertools::izip;
     use std::collections::HashMap;
+
+    /// `fit` lets the optimizer solve for `beta` exactly only if the history
+    /// spans at least two periods of every seasonality, unless told.
+    #[test]
+    fn fit_solves_beta_if_history_spans_two_periods() {
+        let solve_beta = |yearly_seasonality, opts| {
+            let prophet_opts = ProphetOptions {
+                yearly_seasonality,
+                ..Default::default()
+            };
+            let mut prophet = Prophet::new(prophet_opts, MockOptimizer::new());
+            // 682 days.
+            prophet.fit(daily_univariate_ts().head(468), opts).unwrap();
+            prophet.optimizer.take_call().unwrap().opts.solve_beta
+        };
+        // With under two years of data, `auto` turns on only weekly
+        // seasonality.
+        assert_eq!(
+            solve_beta(SeasonalityOption::Auto, OptimizeOpts::default()),
+            Some(true)
+        );
+        let yearly = SeasonalityOption::Fourier(10.try_into().unwrap());
+        assert_eq!(solve_beta(yearly, OptimizeOpts::default()), Some(false));
+        assert_eq!(
+            solve_beta(yearly, OptimizeOpts::default().with_solve_beta(true)),
+            Some(true)
+        );
+    }
 
     /// This test is extracted from the `fit_predict` test of the Python Prophet
     /// library. Since we don't want to depend on an optimizer, this just ensures

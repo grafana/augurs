@@ -52,6 +52,10 @@ fn wasmstan_nans() {
 
 /// Fit the same model with the native and wasmstan optimizers, returning
 /// both sets of predictions.
+///
+/// The native optimizer optimizes `beta` along with the other parameters, as
+/// Stan does, rather than solving for it (see `OptimizeOpts::solve_beta`), so
+/// both take the same steps.
 fn fit_both(
     opts: ProphetOptions,
     regressors: &[(&str, Regressor)],
@@ -67,7 +71,8 @@ fn fit_both(
         for (name, regressor) in regressors {
             prophet.add_regressor(name.to_string(), regressor.clone());
         }
-        prophet.fit(train, Default::default()).unwrap();
+        let opts = OptimizeOpts::default().with_solve_beta(false);
+        prophet.fit(train, opts).unwrap();
         prophet.predict(predict).unwrap()
     }
     (
