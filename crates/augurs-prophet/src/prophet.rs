@@ -164,8 +164,9 @@ impl<O> Prophet<O> {
         self.seasonalities.keys().map(String::as_str)
     }
 
-    /// The names of the regressors added to the model, which training and
-    /// prediction data must include.
+    /// The names of the regressors added to the model, which training data
+    /// must include, and prediction data too, apart from those forecast by
+    /// their own model (see [`Regressor::with_predictor`]).
     pub fn regressor_names(&self) -> impl Iterator<Item = &str> {
         self.regressors.keys().map(String::as_str)
     }
@@ -217,6 +218,15 @@ impl<O> Prophet<O> {
     /// Returns an error if the model has not been fit, or if `data` is `None`
     /// and the model has no training history (see [`Error::MissingHistory`]).
     pub fn predict(&self, data: impl Into<Option<PredictionData>>) -> Result<Predictions, Error> {
+        self.predict_with(data.into(), self.opts.uncertainty_samples > 0)
+    }
+
+    /// Predict, with uncertainty intervals if `uncertainty` is set.
+    pub(super) fn predict_with(
+        &self,
+        data: Option<PredictionData>,
+        uncertainty: bool,
+    ) -> Result<Predictions, Error> {
         let Self {
             optimized: Some(params),
             changepoints_t: Some(changepoints_t),
@@ -226,9 +236,9 @@ impl<O> Prophet<O> {
         else {
             return Err(Error::ModelNotFit);
         };
-        let (df, regressor_draws) = match data.into() {
+        let (df, regressor_draws) = match data {
             Some(mut data) => {
-                let regressor_draws = self.predict_regressors(&mut data, scales)?;
+                let regressor_draws = self.predict_regressors(&mut data, scales, uncertainty)?;
                 (self.setup_prediction_data(data, scales)?, regressor_draws)
             }
             None => (self.history.clone().ok_or(Error::MissingHistory)?, vec![]),
@@ -244,7 +254,7 @@ impl<O> Prophet<O> {
         )?;
         let features = self.make_all_features(&df)?;
         let mut seasonal_components = self.predict_features(&features, params, scales.y_scale)?;
-        if let (Some(samples), true) = (&self.samples, self.opts.uncertainty_samples > 0) {
+        if let (Some(samples), true) = (&self.samples, uncertainty) {
             self.component_intervals(&features, samples, &mut seasonal_components, scales.y_scale);
         }
 
@@ -261,7 +271,7 @@ impl<O> Prophet<O> {
             upper: None,
         };
 
-        if self.opts.uncertainty_samples > 0 {
+        if uncertainty {
             self.predict_uncertainty(
                 &df,
                 &features,
@@ -353,6 +363,17 @@ impl<O> Prophet<O> {
         data: PredictionData,
         scales: &Scales,
     ) -> Result<ProcessedData, Error> {
+        // As in Prophet, regressors forecast by their own models have been
+        // filled in by now, and no regressor can have missing values.
+        if let Some(column) = self.regressors.keys().find(|name| {
+            data.x
+                .get(*name)
+                .is_some_and(|x| x.iter().any(|x| x.is_nan()))
+        }) {
+            return Err(Error::NaNValue {
+                column: column.clone(),
+            });
+        }
         let data = TrainingData {
             n: data.n,
             ds: data.ds,
@@ -445,8 +466,9 @@ impl<O: Optimizer + 'static> Prophet<O> {
 impl<O: Optimizer> Prophet<O> {
     /// Fit the Prophet model to some training data.
     pub fn fit(&mut self, data: TrainingData, mut opts: OptimizeOpts) -> Result<(), Error> {
-        let regressor_predictors = self.fit_regressor_predictors(&data, &opts)?;
+        let regressor_data = self.regressor_predictor_data(&data)?;
         let preprocessed = self.preprocess(data)?;
+        let regressor_predictors = self.fit_regressor_predictors(regressor_data, &opts)?;
         let init = preprocessed.calculate_initial_params(&self.opts)?;
         if opts.jacobian.is_none() {
             let use_jacobian = self.opts.estimation == EstimationMode::Map;
@@ -479,9 +501,10 @@ impl<O: Optimizer> Prophet<O> {
     /// `n / 2` sampling iterations each: set [`SampleOpts::warmup`] and
     /// [`SampleOpts::samples`] to `n / 2` to do the same.
     pub fn fit_mcmc(&mut self, data: TrainingData, opts: SampleOpts) -> Result<(), Error> {
-        let regressor_predictors =
-            self.fit_regressor_predictors(&data, &OptimizeOpts::default())?;
+        let regressor_data = self.regressor_predictor_data(&data)?;
         let preprocessed = self.preprocess(data)?;
+        let regressor_predictors =
+            self.fit_regressor_predictors(regressor_data, &OptimizeOpts::default())?;
         let init = preprocessed.calculate_initial_params(&self.opts)?;
         let (optimized, samples) = match self.constant_fit(&preprocessed, &init) {
             // As in Prophet, a constant series isn't sampled either.
@@ -506,28 +529,42 @@ impl<O: Optimizer> Prophet<O> {
         Ok(())
     }
 
-    /// Fit a model to each regressor that has [`Regressor::with_predictor`]
-    /// options, from all its training values, as Prophet does.
-    fn fit_regressor_predictors(
+    /// The data to fit each regressor's model to, for those that have
+    /// [`Regressor::with_predictor`] options: all the regressor's training
+    /// values, as in Prophet.
+    ///
+    /// A missing regressor is left for [`Prophet::preprocess`] to report.
+    fn regressor_predictor_data(
         &self,
         data: &TrainingData,
+    ) -> Result<Vec<(String, ProphetOptions, TrainingData)>, Error> {
+        self.regressors
+            .iter()
+            .filter_map(|(name, regressor)| {
+                let opts = regressor.predictor.as_deref()?;
+                let x = data.x.get(name)?;
+                Some(
+                    TrainingData::new(data.ds.clone(), x.clone())
+                        .map(|data| (name.clone(), opts.clone(), data)),
+                )
+            })
+            .collect()
+    }
+
+    /// Fit the regressors' models, as Prophet does after checking the data.
+    fn fit_regressor_predictors(
+        &self,
+        regressor_data: Vec<(String, ProphetOptions, TrainingData)>,
         opts: &OptimizeOpts,
     ) -> Result<BTreeMap<String, Prophet<()>>, Error> {
         let mut predictors = BTreeMap::new();
-        for (name, regressor) in &self.regressors {
-            let Some(predictor_opts) = &regressor.predictor else {
-                continue;
-            };
-            let x = data
-                .x
-                .get(name)
-                .ok_or_else(|| Error::MissingRegressor(name.clone()))?;
+        for (name, predictor_opts, data) in regressor_data {
             // A `dyn` optimizer, so that the nested model's type is the same
             // whatever the model's.
             let optimizer: &dyn Optimizer = &self.optimizer;
-            let mut model = Prophet::new((**predictor_opts).clone(), optimizer);
-            model.fit(TrainingData::new(data.ds.clone(), x.clone())?, opts.clone())?;
-            predictors.insert(name.clone(), model.map_optimizer(|_| ()));
+            let mut model = Prophet::new(predictor_opts, optimizer);
+            model.fit(data, opts.clone())?;
+            predictors.insert(name, model.map_optimizer(|_| ()));
         }
         Ok(predictors)
     }
@@ -1377,6 +1414,26 @@ mod test_fit {
         // So a date in the history without training data has no value.
         assert!(matches!(
             prophet.predict(PredictionData::new(vec![train.ds[0] + 1])),
+            Err(Error::NaNValue { column }) if column == "r"
+        ));
+
+        // Given values with gaps, the gaps are filled in the same way, and
+        // values after the history are replaced.
+        let ds = train.ds.iter().chain(&future).copied().collect_vec();
+        let mut r = train.x["r"].clone();
+        r[3] = f64::NAN;
+        r.extend((0..future.len()).map(|i| if i % 2 == 0 { f64::NAN } else { 100.0 }));
+        let gappy = PredictionData::new(ds.clone())
+            .with_regressors(HashMap::from([("r".to_string(), r)]))
+            .unwrap();
+        let expected = prophet.predict(PredictionData::new(ds)).unwrap();
+        assert_all_close(
+            &prophet.predict(gappy.clone()).unwrap().yhat.point,
+            &expected.yhat.point,
+        );
+        // Without a model to fill them in, gaps are an error.
+        assert!(matches!(
+            given.predict(gappy),
             Err(Error::NaNValue { column }) if column == "r"
         ));
     }

@@ -751,12 +751,13 @@ impl<O> Prophet<O> {
     /// Prophet does: after the history, their forecasts, replacing any
     /// given; up to its end, the training values where none were given.
     ///
-    /// With `uncertainty_samples`, also returns draws of their values after
-    /// the history, for [`Prophet::predict_uncertainty`].
+    /// With `uncertainty`, also returns draws of their values after the
+    /// history, for [`Prophet::predict_uncertainty`].
     pub(super) fn predict_regressors(
         &self,
         data: &mut PredictionData,
         scales: &Scales,
+        uncertainty: bool,
     ) -> Result<Vec<RegressorDraws>, Error> {
         if self.regressor_predictors.is_empty() {
             return Ok(vec![]);
@@ -789,11 +790,13 @@ impl<O> Prophet<O> {
             if future.is_empty() {
                 continue;
             }
-            let forecast = model.predict(future_data.clone())?;
+            // The draws come from `predictive_samples`, so the forecast needs
+            // no intervals.
+            let forecast = model.predict_with(Some(future_data.clone()), false)?;
             for (&i, &v) in future.iter().zip(&forecast.yhat.point) {
                 x[i] = v;
             }
-            if self.opts.uncertainty_samples > 0 {
+            if uncertainty {
                 let (mut values, n_draws) = model.predictive_samples(future_data.clone())?;
                 for v in &mut values {
                     *v = (*v - scale.mu) / scale.std;

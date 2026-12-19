@@ -1731,6 +1731,9 @@ fn prophet_error(e: Error) -> PyErr {
         Error::MissingRegressor(name) => {
             PyValueError::new_err(format!("Regressor '{name}' missing from dataframe"))
         }
+        Error::NaNValue { column } => {
+            PyValueError::new_err(format!("Found NaN in column '{column}'"))
+        }
         Error::OptimizationFailed(_) | Error::ModelNotFit | Error::MissingHistory => {
             PyRuntimeError::new_err(e.to_string())
         }

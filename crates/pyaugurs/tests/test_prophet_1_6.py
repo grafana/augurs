@@ -149,6 +149,21 @@ def test_regressor_predictor_dates_in_any_order():
     pd.testing.assert_frame_equal(model.predict(future.set_index("ds", drop=False)), expected)
 
 
+def test_regressor_predictor_fills_gaps():
+    train = regressor_df().iloc[:70]
+    model = fit_with_predictor(Prophet(uncertainty_samples=0))
+    # The dates merged with the training data, so the regressor is NaN after
+    # the history, as in Prophet's docs; and missing a day in it.
+    future = model.make_future_dataframe(periods=20).merge(train[["ds", "reg"]], how="left")
+    future.loc[3, "reg"] = np.nan
+    pd.testing.assert_frame_equal(model.predict(future), model.predict(future[["ds"]]))
+    # Without a model to fill them in, as in Prophet, gaps are an error.
+    for model in [prophet_model, Prophet]:
+        plain = model(uncertainty_samples=0).add_regressor("reg").fit(train)
+        with pytest.raises(ValueError, match="Found NaN in column 'reg'"):
+            plain.predict(future)
+
+
 def test_regressor_predictor_options():
     future = regressor_df().iloc[70:][["ds"]]
     options = {"growth": "flat", "weekly_seasonality": False}
