@@ -511,6 +511,10 @@ struct PerSegment {
     /// Scratch space for `w_c`, and for the gradient with respect to it.
     w: Vec<f64>,
     grad_w: Vec<f64>,
+    /// Scratch space for the derivatives with respect to each segment's
+    /// rate and offset.
+    grad_rate: Vec<f64>,
+    grad_offset: Vec<f64>,
 }
 
 /// Data and scratch space for evaluating the likelihood directly.
@@ -904,7 +908,7 @@ impl PerSegment {
     ) -> Self {
         let linear = inputs.trend_indicator == TrendIndicator::Linear;
         let q = Self::n_coefficients(inputs, additive.len(), multiplicative.len());
-        let segments = Self::ranges(inputs)
+        let segments: Vec<_> = Self::ranges(inputs)
             .map(|range| {
                 let n = range.len();
                 let t = &inputs.t[range.clone()];
@@ -923,11 +927,13 @@ impl PerSegment {
             })
             .collect();
         Self {
-            segments,
             multiplicative: multiplicative.iter().map(|(k, _)| *k).collect(),
             additive: additive.iter().map(|(k, _)| *k).collect(),
             w: vec![0.0; q],
             grad_w: vec![0.0; q],
+            grad_rate: vec![0.0; segments.len()],
+            grad_offset: vec![0.0; segments.len()],
+            segments,
         }
     }
 
@@ -979,13 +985,13 @@ impl PerSegment {
             additive,
             w,
             grad_w,
+            grad_rate,
+            grad_offset,
         } = self;
         // The rate block is empty for a flat trend.
         let block = 1 + multiplicative.len();
         let rate_block = if linear { block } else { 0 };
         let (grad_trend, grad_beta) = grad.split_at_mut(DELTA + inputs.n_changepoints);
-        let mut grad_rate = vec![0.0; segments.len()];
-        let mut grad_offset = vec![0.0; segments.len()];
         let mut rss = 0.0;
         for (c, segment) in segments.iter_mut().enumerate() {
             let (rate, offset) = (seg.rate[c], seg.offset[c]);
@@ -1011,8 +1017,8 @@ impl PerSegment {
         if linear {
             linear_trend_gradient(
                 inputs.t_change,
-                &grad_rate,
-                &grad_offset,
+                grad_rate,
+                grad_offset,
                 grad_k,
                 grad_m,
                 grad_delta,
