@@ -1922,48 +1922,57 @@ mod test {
 
     #[test]
     fn per_segment_matches_direct() {
-        for trend in [TrendIndicator::Linear, TrendIndicator::Flat] {
-            for additive in [false, true] {
-                let mut data = data(trend, true);
-                if !additive {
-                    data.s_a = vec![0; 4];
-                    data.s_m = vec![1; 4];
-                }
-                let n = data.y.len();
-                let (add, mult) = (
-                    feature_columns(&data, &data.s_a),
-                    feature_columns(&data, &data.s_m),
+        for (trend, additive, short_segments) in [
+            (TrendIndicator::Linear, false, false),
+            (TrendIndicator::Linear, true, false),
+            (TrendIndicator::Linear, true, true),
+            (TrendIndicator::Flat, false, false),
+            (TrendIndicator::Flat, true, false),
+        ] {
+            let mut data = data(trend, true);
+            if !additive {
+                data.s_a = vec![0; 4];
+                data.s_m = vec![1; 4];
+            }
+            if short_segments {
+                // Segments of 12, 1, 0 and 47 points, so two have fewer
+                // points than coefficients.
+                data.t_change = vec![0.2, 0.205, 0.21];
+            }
+            let n = data.y.len();
+            let (add, mult) = (
+                feature_columns(&data, &data.s_a),
+                feature_columns(&data, &data.s_m),
+            );
+            let mut model = Model::new(&data, true).unwrap();
+            let per_segment = PerSegment::new(&model.inputs, &add, &mult);
+            let direct = Direct {
+                additive: add,
+                multiplicative: mult,
+                xa: vec![0.0; n],
+                xm: vec![0.0; n],
+            };
+            let mut x = X.to_vec();
+            for _ in 0..2 {
+                model.likelihood = Likelihood::Direct(direct.clone());
+                let mut expected = vec![0.0; x.len()];
+                let f_expected = model.eval(&x, &mut expected).unwrap();
+                model.likelihood = Likelihood::PerSegment(per_segment.clone());
+                let mut actual = vec![0.0; x.len()];
+                let f_actual = model.eval(&x, &mut actual).unwrap();
+                let msg = format!("{trend:?}, additive={additive}, short={short_segments}");
+                assert!(
+                    (f_actual - f_expected).abs() < 1e-9 * f_expected.abs(),
+                    "{msg}: {f_actual} vs {f_expected}"
                 );
-                let mut model = Model::new(&data, true).unwrap();
-                let per_segment = PerSegment::new(&model.inputs, &add, &mult);
-                let direct = Direct {
-                    additive: add,
-                    multiplicative: mult,
-                    xa: vec![0.0; n],
-                    xm: vec![0.0; n],
-                };
-                let mut x = X.to_vec();
-                for _ in 0..2 {
-                    model.likelihood = Likelihood::Direct(direct.clone());
-                    let mut expected = vec![0.0; x.len()];
-                    let f_expected = model.eval(&x, &mut expected).unwrap();
-                    model.likelihood = Likelihood::PerSegment(per_segment.clone());
-                    let mut actual = vec![0.0; x.len()];
-                    let f_actual = model.eval(&x, &mut actual).unwrap();
-                    let msg = format!("{trend:?}, additive={additive}");
+                for (a, e) in actual.iter().zip(&expected) {
                     assert!(
-                        (f_actual - f_expected).abs() < 1e-9 * f_expected.abs(),
-                        "{msg}: {f_actual} vs {f_expected}"
+                        (a - e).abs() < 1e-8 * e.abs().max(1.0),
+                        "{msg}: {actual:?} vs {expected:?}"
                     );
-                    for (a, e) in actual.iter().zip(&expected) {
-                        assert!(
-                            (a - e).abs() < 1e-8 * e.abs().max(1.0),
-                            "{msg}: {actual:?} vs {expected:?}"
-                        );
-                    }
-                    // And at a point with larger, negative effects.
-                    x.iter_mut().for_each(|x| *x *= -2.0);
                 }
+                // And at a point with larger, negative effects.
+                x.iter_mut().for_each(|x| *x *= -2.0);
             }
         }
     }
