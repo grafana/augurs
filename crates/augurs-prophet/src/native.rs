@@ -188,6 +188,7 @@ impl Optimizer for NativeOptimizer {
         for (i, c) in chains.iter().enumerate() {
             tracing::debug!(
                 chain = i,
+                whitened = whitening.is_some(),
                 stepsize = c.stepsize,
                 n_leapfrog = c.n_leapfrog,
                 "finished sampling"
@@ -291,14 +292,19 @@ impl Whitening {
             x0.to_vec(),
             &Settings::new(&Default::default()),
         )
-        .inspect_err(|e| tracing::debug!("not whitening the sampler: no mode found: {e}"))
+        .inspect_err(|e| {
+            tracing::warn!("sampling without whitening, which may mix slowly: no mode found: {e}")
+        })
         .ok()?;
         let n = center.len();
         let hessian = projected.hessian(&model.inputs, &center);
         let Some(cholesky) =
             nalgebra::Cholesky::new(nalgebra::DMatrix::from_row_slice(n, n, &hessian))
         else {
-            tracing::debug!("not whitening the sampler: the Hessian isn't positive definite");
+            tracing::warn!(
+                "sampling without whitening, which may mix slowly: \
+                 the Hessian at the mode isn't positive definite"
+            );
             return None;
         };
         let l = cholesky.l();
