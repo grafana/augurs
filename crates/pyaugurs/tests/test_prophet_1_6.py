@@ -80,3 +80,17 @@ def test_nan_holiday_window():
         prophet.Prophet(holidays=holidays)
     with pytest.raises(ValueError, match="Found a NaN in holidays dataframe"):
         Prophet(holidays=holidays)
+
+
+@pytest.mark.parametrize(
+    "build, match",
+    [
+        (lambda m: m(growth="exp"), 'Parameter "growth" should be "linear", "logistic" or "flat".'),
+        (lambda m: m().add_seasonality(name="m", period=30, fourier_order=0), "Fourier Order must be > 0"),
+        (lambda m: m().add_seasonality(name="m", period=30, fourier_order=-1), "Fourier Order must be > 0"),
+    ],
+)
+def test_errors_match_prophet(build, match):
+    for model in [prophet.Prophet, Prophet]:
+        with pytest.raises(ValueError, match=match):
+            build(model)

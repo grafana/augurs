@@ -658,12 +658,14 @@ impl Prophet {
             }
             match key.as_str() {
                 "growth" => {
-                    o.growth = Some(match value.extract::<String>()?.as_str() {
-                        "linear" => GrowthType::Linear,
-                        "logistic" => GrowthType::Logistic,
-                        "flat" => GrowthType::Flat,
-                        other => {
-                            return Err(invalid(&key, other, "'linear', 'logistic' or 'flat'"))
+                    o.growth = Some(match value.extract::<String>().ok().as_deref() {
+                        Some("linear") => GrowthType::Linear,
+                        Some("logistic") => GrowthType::Logistic,
+                        Some("flat") => GrowthType::Flat,
+                        _ => {
+                            return Err(PyValueError::new_err(
+                                r#"Parameter "growth" should be "linear", "logistic" or "flat"."#,
+                            ))
                         }
                     })
                 }
@@ -774,7 +776,7 @@ impl Prophet {
         mut slf: PyRefMut<'py, Self>,
         name: String,
         period: f64,
-        fourier_order: u32,
+        fourier_order: i64,
         prior_scale: Option<f64>,
         mode: Option<&Bound<'py, PyAny>>,
         condition_name: Option<String>,
@@ -783,8 +785,10 @@ impl Prophet {
         if !["daily", "weekly", "yearly"].contains(&name.as_str()) {
             slf.validate_name(&name, Component::Seasonality)?;
         }
-        let fourier_order = NonZeroU32::new(fourier_order)
-            .ok_or_else(|| PyValueError::new_err("fourier_order must be positive"))?;
+        let fourier_order = u32::try_from(fourier_order)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| PyValueError::new_err("Fourier Order must be > 0"))?;
         let mut seasonality = Seasonality::new(positive(period)?, fourier_order);
         if let Some(prior_scale) = prior_scale {
             seasonality = seasonality.with_prior_scale(positive(prior_scale)?);
