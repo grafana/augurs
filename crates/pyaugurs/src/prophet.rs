@@ -1,16 +1,21 @@
 //! Bindings for the Prophet model and its optimizer.
 
-use numpy::{AllowTypeChange, PyArrayLike1, PyArrayLike2, ToPyArray};
+use numpy::{
+    ndarray::{Array1, Axis},
+    AllowTypeChange, PyArrayLike1, PyArrayLike2, ToPyArray,
+};
 use pyo3::{
-    exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError},
+    exceptions::{
+        PyImportError, PyKeyError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+    },
     prelude::*,
-    types::{PyBool, PyDict},
+    types::{PyBool, PyDict, PyType},
 };
 
-use std::{collections::HashMap, num::NonZeroU32};
+use std::{collections::HashMap, ffi::CStr, num::NonZeroU32};
 
 use augurs_prophet::{
-    optimizer::{Data, InitialParams, OptimizeOpts},
+    optimizer::{Data, InitialParams, OptimizeOpts, OptimizedParams},
     Algorithm, Error, FeatureMode, FeaturePrediction, GrowthType, NativeOptimizer,
     OptProphetOptions, Optimizer, PositiveFloat, PredictionData, Regressor, Scaling, Seasonality,
     SeasonalityOption, Standardize, TrainingData, TrendIndicator,
@@ -56,6 +61,25 @@ pub fn optimize_prophet<'py>(
     data: &Bound<'py, PyDict>,
     opts: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let (init, data) = stan_inputs(init, data)?;
+    let opts = optimize_opts("optimize_prophet", opts)?;
+    let params = optimize(py, &init, &data, &opts)?;
+
+    let out = PyDict::new(py);
+    out.set_item("k", params.k)?;
+    out.set_item("m", params.m)?;
+    out.set_item("sigma_obs", *params.sigma_obs)?;
+    out.set_item("delta", params.delta.to_pyarray(py))?;
+    out.set_item("beta", params.beta.to_pyarray(py))?;
+    out.set_item("trend", params.trend.to_pyarray(py))?;
+    Ok(out)
+}
+
+/// Convert a Prophet Stan backend's `stan_init` and `stan_data` dicts.
+fn stan_inputs<'py>(
+    init: &Bound<'py, PyDict>,
+    data: &Bound<'py, PyDict>,
+) -> PyResult<(InitialParams, Data)> {
     let init = InitialParams {
         k: item(init, "k")?.extract()?,
         m: item(init, "m")?.extract()?,
@@ -92,24 +116,22 @@ pub fn optimize_prophet<'py>(
             .map(positive)
             .collect::<PyResult<_>>()?,
     };
-    let opts = optimize_opts("optimize_prophet", opts)?;
+    Ok((init, data))
+}
 
-    let params = py
-        .detach(|| {
-            NativeOptimizer::new()
-                .optimize(&init, &data, &opts)
-                .map_err(|e| e.to_string())
-        })
-        .map_err(PyRuntimeError::new_err)?;
-
-    let out = PyDict::new(py);
-    out.set_item("k", params.k)?;
-    out.set_item("m", params.m)?;
-    out.set_item("sigma_obs", *params.sigma_obs)?;
-    out.set_item("delta", params.delta.to_pyarray(py))?;
-    out.set_item("beta", params.beta.to_pyarray(py))?;
-    out.set_item("trend", params.trend.to_pyarray(py))?;
-    Ok(out)
+/// Run the native optimizer without holding the GIL.
+fn optimize(
+    py: Python<'_>,
+    init: &InitialParams,
+    data: &Data,
+    opts: &OptimizeOpts,
+) -> PyResult<OptimizedParams> {
+    py.detach(|| {
+        NativeOptimizer::new()
+            .optimize(init, data, opts)
+            .map_err(|e| e.to_string())
+    })
+    .map_err(PyRuntimeError::new_err)
 }
 
 fn item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
@@ -167,6 +189,262 @@ fn optimize_opts(func: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Opt
         }
     }
     Ok(opts)
+}
+
+/// The name the `prophet` package knows `ProphetBackend` by.
+const BACKEND_NAME: &str = "AUGURS";
+
+/// Options of CmdStanPy's `optimize` that don't change the estimate, which
+/// `ProphetBackend.fit` accepts and ignores.
+const CMDSTANPY_ONLY_OPTIONS: [&str; 9] = [
+    "seed",
+    "output_dir",
+    "sig_figs",
+    "save_profile",
+    "save_iterations",
+    "show_console",
+    "refresh",
+    "time_fmt",
+    "timeout",
+];
+
+/// A Stan backend for the `prophet` package that fits models with augurs'
+/// native optimizer instead of Stan.
+///
+/// Assign it to a model before fitting:
+///
+/// ```python
+/// from prophet import Prophet
+/// import augurs as aug
+///
+/// m = Prophet()
+/// m.stan_backend = aug.ProphetBackend()
+/// m.fit(df)
+/// ```
+///
+/// It fits like Prophet's CmdStanPy backend: Newton for fewer than 100
+/// points, otherwise L-BFGS, with `iter=10000`, falling back to Newton if
+/// L-BFGS fails and `newton_fallback` is set. Keyword arguments to
+/// `Prophet.fit` are those of `optimize_prophet`, plus `init` (custom
+/// initial values, used where they're valid) and `inits` (initial values
+/// used as given). CmdStanPy's options that don't change the estimate,
+/// such as `seed` and `show_console`, are ignored.
+///
+/// Creating one calls `register_prophet_backend`, so that `cross_validation`
+/// and regressor models, which recreate the model by backend name, use it too.
+/// MCMC sampling (`mcmc_samples > 0`) isn't supported yet.
+///
+/// :param newton_fallback: whether to retry with Newton if L-BFGS fails.
+#[derive(Debug)]
+#[pyclass(module = "augurs")]
+pub struct ProphetBackend {
+    /// Whether to retry with Newton if L-BFGS fails.
+    #[pyo3(get, set)]
+    newton_fallback: bool,
+}
+
+#[pymethods]
+impl ProphetBackend {
+    #[new]
+    #[pyo3(signature = (newton_fallback = true))]
+    fn new(py: Python<'_>, newton_fallback: bool) -> PyResult<Self> {
+        match register_prophet_backend(py) {
+            // Without `prophet` there's nothing to register with.
+            Err(e) if e.is_instance_of::<PyImportError>(py) => {}
+            result => result?,
+        }
+        Ok(Self { newton_fallback })
+    }
+
+    /// The name the `prophet` package knows this backend by: `"AUGURS"`.
+    #[staticmethod]
+    fn get_type() -> &'static str {
+        BACKEND_NAME
+    }
+
+    /// There's no compiled model to load, so this returns `None`.
+    fn load_model(&self) {}
+
+    /// Always `None`, as there's no Stan fit. Prophet copies it after fitting.
+    #[getter]
+    fn stan_fit(&self) {}
+
+    /// Set options, as for Prophet's Stan backends. The only option is
+    /// `newton_fallback`.
+    ///
+    /// :raises ValueError: for any other option.
+    #[pyo3(signature = (**options))]
+    fn set_options(&mut self, options: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+        for (key, value) in options.into_iter().flatten() {
+            let key: String = key.extract()?;
+            match key.as_str() {
+                "newton_fallback" => self.newton_fallback = value.is_truthy()?,
+                _ => return Err(PyValueError::new_err(format!("Unknown option {key}"))),
+            }
+        }
+        Ok(())
+    }
+
+    /// Does nothing: unlike Stan, augurs leaves no output files behind.
+    fn cleanup(&self) {}
+
+    /// Fit the Prophet model's parameters, as Prophet's Stan backends do.
+    ///
+    /// :return: `k`, `m`, `sigma_obs`, `delta`, `beta` and `trend` as
+    ///          arrays with one row, like the CmdStanPy backend's.
+    /// :raises RuntimeError: if the optimization fails, after falling back
+    ///                       to Newton if `newton_fallback` is set.
+    #[pyo3(signature = (stan_init, stan_data, **kwargs))]
+    fn fit<'py>(
+        &self,
+        py: Python<'py>,
+        stan_init: &Bound<'py, PyDict>,
+        stan_data: &Bound<'py, PyDict>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let kwargs = match kwargs {
+            Some(kwargs) => kwargs.copy()?,
+            None => PyDict::new(py),
+        };
+        for option in CMDSTANPY_ONLY_OPTIONS {
+            if kwargs.contains(option)? {
+                kwargs.del_item(option)?;
+            }
+        }
+        let init = if let Some(inits) = kwargs.get_item("inits")? {
+            kwargs.del_item("inits")?;
+            inits.cast_into::<PyDict>()?
+        } else if let Some(custom) = kwargs.get_item("init")? {
+            kwargs.del_item("init")?;
+            sanitize_custom_inits(py, stan_init, &custom)?
+        } else {
+            stan_init.clone()
+        };
+        let (init, data) = stan_inputs(&init, stan_data)?;
+        if !kwargs.contains("algorithm")? {
+            let algorithm = if data.T < 100 { "Newton" } else { "LBFGS" };
+            kwargs.set_item("algorithm", algorithm)?;
+        }
+        if !kwargs.contains("iter")? {
+            kwargs.set_item("iter", 10_000)?;
+        }
+        let mut opts = optimize_opts("fit", Some(&kwargs))?;
+
+        let params = match optimize(py, &init, &data, &opts) {
+            Err(e) if self.newton_fallback && opts.algorithm != Some(Algorithm::Newton) => {
+                py.import("logging")?
+                    .call_method1("getLogger", ("prophet.models",))?
+                    .call_method1(
+                        "warning",
+                        (format!(
+                            "Optimization terminated abnormally ({e}). Falling back to Newton."
+                        ),),
+                    )?;
+                opts.algorithm = Some(Algorithm::Newton);
+                optimize(py, &init, &data, &opts)?
+            }
+            result => result?,
+        };
+
+        let row = |values: Vec<f64>| Array1::from(values).insert_axis(Axis(0)).to_pyarray(py);
+        let out = PyDict::new(py);
+        out.set_item("k", row(vec![params.k]))?;
+        out.set_item("m", row(vec![params.m]))?;
+        out.set_item("sigma_obs", row(vec![*params.sigma_obs]))?;
+        out.set_item("delta", row(params.delta))?;
+        out.set_item("beta", row(params.beta))?;
+        out.set_item("trend", row(params.trend))?;
+        Ok(out)
+    }
+
+    /// MCMC sampling isn't supported yet.
+    ///
+    /// :raises NotImplementedError: always.
+    #[pyo3(signature = (stan_init, stan_data, samples, **kwargs))]
+    fn sampling(
+        &self,
+        stan_init: &Bound<'_, PyDict>,
+        stan_data: &Bound<'_, PyDict>,
+        samples: usize,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        let _ = (stan_init, stan_data, samples, kwargs);
+        Err(PyNotImplementedError::new_err(
+            "augurs doesn't support MCMC sampling yet, so mcmc_samples must be 0",
+        ))
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> (Bound<'py, PyType>, (bool,)) {
+        (slf.get_type(), (slf.borrow().newton_fallback,))
+    }
+}
+
+/// Like Prophet's `sanitize_custom_inits`: use each parameter in `custom`
+/// if it's valid, and the one in `default` otherwise.
+fn sanitize_custom_inits<'py>(
+    py: Python<'py>,
+    default: &Bound<'py, PyDict>,
+    custom: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = default.copy()?;
+    for param in ["k", "m", "sigma_obs"] {
+        if let Ok(value) = custom.get_item(param).and_then(|v| v.extract::<f64>()) {
+            out.set_item(param, value)?;
+        }
+    }
+    let shape = py.import("numpy")?.getattr("shape")?;
+    for param in ["delta", "beta"] {
+        if let Ok(value) = custom.get_item(param) {
+            if shape
+                .call1((&value,))?
+                .eq(shape.call1((item(default, param)?,))?)?
+            {
+                out.set_item(param, value)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Python code that teaches the `prophet` package the name of a backend.
+const REGISTER_BACKEND: &CStr = cr#"
+from prophet.models import StanBackendEnum
+
+
+def register(backend):
+    original = StanBackendEnum.get_backend_class
+    if getattr(original, "__augurs__", False):
+        return
+
+    def get_backend_class(name):
+        if name == backend.get_type():
+            return backend
+        return original(name)
+
+    get_backend_class.__augurs__ = True
+    get_backend_class.__doc__ = original.__doc__
+    StanBackendEnum.get_backend_class = staticmethod(get_backend_class)
+"#;
+
+/// Let the `prophet` package find `ProphetBackend` by its name, `"AUGURS"`.
+///
+/// Afterwards `Prophet(stan_backend="AUGURS")` works, and so do
+/// `cross_validation` and regressor models, which recreate the model by
+/// backend name. This wraps `prophet.models.StanBackendEnum.get_backend_class`;
+/// calling it again does nothing. Creating a `ProphetBackend` calls it.
+///
+/// :raises ImportError: if `prophet` isn't installed.
+#[pyfunction]
+pub fn register_prophet_backend(py: Python<'_>) -> PyResult<()> {
+    PyModule::from_code(
+        py,
+        REGISTER_BACKEND,
+        c"augurs/register_prophet_backend.py",
+        c"augurs._register_prophet_backend",
+    )?
+    .getattr("register")?
+    .call1((py.get_type::<ProphetBackend>(),))?;
+    Ok(())
 }
 
 /// A Prophet forecasting model, fitted with augurs' native optimizer instead of Stan.
