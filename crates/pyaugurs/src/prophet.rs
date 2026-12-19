@@ -7,7 +7,8 @@ use numpy::{
 use pyo3::{
     exceptions::{PyImportError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
-    types::{PyBool, PyDict, PyFloat, PyInt, PyTuple, PyType},
+    sync::PyOnceLock,
+    types::{PyBool, PyDict, PyFloat, PyInt, PyString, PyTuple, PyType},
 };
 use serde::{Deserialize, Serialize};
 
@@ -547,6 +548,88 @@ fn sanitize_custom_inits<'py>(
     Ok(out)
 }
 
+/// Python code for `make_future_dataframe` and `history_dates`, which follows
+/// Prophet's, with pandas only where it's needed.
+const FUTURE_DATES: &CStr = cr#"
+import re
+
+import numpy as np
+
+# pandas frequencies that are a whole number of a numpy unit, which numpy
+# can step through without pandas.
+FIXED = re.compile(r"([1-9]\d*)?(D|h|min|s)")
+UNITS = {"D": "D", "h": "h", "min": "m", "s": "s"}
+
+
+def pandas(dataframe):
+    """pandas, if the model was fitted to a DataFrame and it can be imported."""
+    if dataframe:
+        try:
+            import pandas
+
+            return pandas
+        except ImportError:
+            pass
+    return None
+
+
+def history_dates(dates, dataframe):
+    pd = pandas(dataframe)
+    return dates if pd is None else pd.Series(dates, name="ds")
+
+
+def make_future_dataframe(dates, dataframe, periods, freq="D", include_history=True):
+    if not isinstance(periods, (int, np.integer)) or periods < 0:
+        raise ValueError("periods must be a non-negative integer.")
+    pd = pandas(dataframe)
+    last = dates[-1]
+    fixed = FIXED.fullmatch(freq) if pd is None and isinstance(freq, str) else None
+    if fixed:
+        step = np.timedelta64(int(fixed[1] or 1), UNITS[fixed[2]])
+        future = last + step * np.arange(1, periods + 1)
+    else:
+        try:
+            import pandas as date_pd
+        except ImportError:
+            raise ImportError(
+                f"make_future_dataframe needs pandas for freq={freq!r}; install it, "
+                "or use a fixed frequency such as 'D', 'h', '15min' or 's'"
+            ) from None
+        if freq is None:
+            # As in Prophet, the tail makes inferring the frequency more reliable.
+            freq = date_pd.infer_freq(date_pd.Series(dates).tail(5))
+            if freq is None:
+                raise Exception("Unable to infer `freq`")
+        future = date_pd.date_range(start=last, periods=periods + 1, freq=freq)
+        future = future[future > last][:periods].to_numpy()
+    ds = np.concatenate((dates, future)) if include_history else future
+    if pd is None:
+        return {"ds": ds.astype("datetime64[s]")}
+    return pd.DataFrame({"ds": ds})
+"#;
+
+/// The module of `FUTURE_DATES`, loaded once.
+fn future_dates(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
+    static MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+    MODULE
+        .get_or_try_init(py, || {
+            PyModule::from_code(
+                py,
+                FUTURE_DATES,
+                c"augurs/future_dates.py",
+                c"augurs._future_dates",
+            )
+            .map(Bound::unbind)
+        })
+        .map(|module| module.bind(py))
+}
+
+/// Prophet's default `freq` for `make_future_dataframe`, which can't be
+/// `None`: that infers the frequency.
+fn daily() -> Py<PyAny> {
+    Python::attach(|py| PyString::new(py, "D").into_any().unbind())
+}
+
 /// Python code that teaches the `prophet` package the name of a backend.
 const REGISTER_BACKEND: &CStr = cr#"
 from prophet.models import StanBackendEnum
@@ -1052,6 +1135,63 @@ impl Prophet {
         Ok(out.into_any())
     }
 
+    /// The dates of the training data, sorted and each once, including those
+    /// without a value, as in Prophet.
+    ///
+    /// A pandas Series named `ds` if `fit` was given a DataFrame, and
+    /// otherwise a numpy `datetime64[s]` array; `None` if the model hasn't
+    /// been fitted, or was loaded without its history.
+    #[getter]
+    fn history_dates<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let Some(dates) = self.history_dates_array(py)? else {
+            return Ok(None);
+        };
+        future_dates(py)?
+            .getattr("history_dates")?
+            .call1((dates, self.dataframe))
+            .map(Some)
+    }
+
+    /// Make a table of the dates to forecast, as Prophet does: `periods`
+    /// dates after the last training date, `freq` apart, after the training
+    /// dates if `include_history`.
+    ///
+    /// :param periods: the number of dates to forecast.
+    /// :param freq: a pandas frequency, such as `"D"`, `"h"` or `"MS"`, or
+    ///              `None` to infer it from the training dates. Without
+    ///              pandas, only fixed ones, such as `"D"` or `"15min"`, work.
+    /// :param include_history: whether to start with the training dates.
+    /// :return: a DataFrame with a `ds` column if `fit` was given a
+    ///          DataFrame, and otherwise a dict with a `ds` array.
+    /// :raises RuntimeError: if the model hasn't been fitted, or was loaded
+    ///                       without its history.
+    #[pyo3(
+        signature = (periods, freq = daily(), include_history = true),
+        text_signature = "(self, periods, freq='D', include_history=True)"
+    )]
+    fn make_future_dataframe<'py>(
+        &self,
+        py: Python<'py>,
+        periods: Bound<'py, PyAny>,
+        freq: Py<PyAny>,
+        include_history: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let Some(dates) = self.history_dates_array(py)? else {
+            return Err(PyRuntimeError::new_err(if self.inner.is_fitted() {
+                "the model was loaded without its history, which make_future_dataframe needs"
+            } else {
+                "Model has not been fit."
+            }));
+        };
+        future_dates(py)?.getattr("make_future_dataframe")?.call1((
+            dates,
+            self.dataframe,
+            periods,
+            freq,
+            include_history,
+        ))
+    }
+
     /// Serialize the model, fitted or not, to a JSON string.
     ///
     /// :param include_history: whether to include the training data, which
@@ -1138,6 +1278,18 @@ impl Prophet {
 type ExtraColumns = (HashMap<String, Vec<f64>>, HashMap<String, Vec<bool>>);
 
 impl Prophet {
+    /// The training dates as a numpy `datetime64[s]` array, if the model has them.
+    fn history_dates_array<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.inner
+            .history_dates()
+            .map(|dates| {
+                dates
+                    .to_pyarray(py)
+                    .call_method1("astype", ("datetime64[s]",))
+            })
+            .transpose()
+    }
+
     /// With country holidays, the holidays given to the constructor plus the
     /// country's holidays in the years of `ds`.
     fn holidays_for(&self, ds: &[i64]) -> PyResult<Option<HashMap<String, Holiday>>> {

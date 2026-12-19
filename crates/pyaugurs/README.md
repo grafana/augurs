@@ -120,7 +120,7 @@ df = pd.DataFrame({
     "y": np.sin(np.arange(400) * 2 * np.pi / 7) + np.arange(400) / 100,
 })
 m = aug.Prophet(interval_width=0.9).fit(df)
-future = pd.DataFrame({"ds": pd.date_range("2025-02-04", periods=30, freq="D")})
+future = m.make_future_dataframe(periods=30, include_history=False)
 forecast = m.predict(future)  # a DataFrame, as `future` is one: ds, trend, yhat_lower, ...
 
 # Holidays work as in Prophet: a table with optional windows and prior scales,

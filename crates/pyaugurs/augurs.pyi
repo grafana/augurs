@@ -299,6 +299,32 @@ class Prophet:
         of numpy arrays, so augurs never needs pandas itself.
         """
 
+    @property
+    def history_dates(self) -> pd.Series | npt.NDArray[np.datetime64] | None:
+        """
+        The dates of the training data, sorted and each once, including those
+        without a value, as in Prophet: a pandas Series named `ds` if `fit`
+        was given a DataFrame, and otherwise a `datetime64[s]` array. `None`
+        if the model hasn't been fitted, or was loaded without its history.
+        """
+
+    def make_future_dataframe(
+        self, periods: int, freq: str | None = "D", include_history: bool = True
+    ) -> pd.DataFrame | dict[str, npt.NDArray[np.datetime64]]:
+        """
+        Make a table of the dates to forecast, as Prophet does: `periods`
+        dates after the last training date, `freq` apart, after the training
+        dates if `include_history`.
+
+        `freq` is a pandas frequency, or `None` to infer it from the training
+        dates. Without pandas, only fixed frequencies, such as `"D"`, `"h"` or
+        `"15min"`, work. Returns a DataFrame with a `ds` column if `fit` was
+        given a DataFrame, and otherwise a dict with a `ds` array.
+
+        Raises `RuntimeError` if the model hasn't been fitted, or was loaded
+        without its history.
+        """
+
     def to_json(self, include_history: bool = True) -> str:
         """
         Serialize the model to JSON. Without its history, the JSON is much
