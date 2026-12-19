@@ -115,16 +115,14 @@ use augurs::prophet::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configure Prophet with custom settings
-    let options = ProphetOptions {
+    let options = ProphetOptions::default()
         // Set growth model
-        growth: GrowthType::Linear,
+        .with_growth(GrowthType::Linear)
         // Configure seasonality
-        seasonality_mode: FeatureMode::Multiplicative,
-        yearly_seasonality: SeasonalityOption::Manual(true),
-        weekly_seasonality: SeasonalityOption::Manual(true),
-        daily_seasonality: SeasonalityOption::Manual(false),
-        ..Default::default()
-    };
+        .with_seasonality_mode(FeatureMode::Multiplicative)
+        .with_yearly_seasonality(SeasonalityOption::Manual(true))
+        .with_weekly_seasonality(SeasonalityOption::Manual(true))
+        .with_daily_seasonality(SeasonalityOption::Manual(false));
 
     let optimizer = NativeOptimizer::new();
     let mut prophet = Prophet::new(options, optimizer);

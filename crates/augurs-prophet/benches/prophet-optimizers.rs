@@ -66,18 +66,12 @@ fn cases() -> Vec<(&'static str, ProphetOptions, TrainingData)> {
         ("linear", ProphetOptions::default(), daily.clone()),
         (
             "multiplicative",
-            ProphetOptions {
-                seasonality_mode: FeatureMode::Multiplicative,
-                ..Default::default()
-            },
+            ProphetOptions::default().with_seasonality_mode(FeatureMode::Multiplicative),
             daily.clone(),
         ),
         (
             "logistic",
-            ProphetOptions {
-                growth: GrowthType::Logistic,
-                ..Default::default()
-            },
+            ProphetOptions::default().with_growth(GrowthType::Logistic),
             daily.with_cap(vec![80.0; n]).unwrap(),
         ),
         ("linear-5m", ProphetOptions::default(), five_minutely()),
