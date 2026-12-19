@@ -14,9 +14,10 @@
 //! adjustment for that transform is only included if [`OptimizeOpts::jacobian`]
 //! is `true`.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Mutex};
 
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, Rng, RngExt, SeedableRng};
+use statrs::distribution::Normal;
 
 use crate::{
     features::DistinctRows,
@@ -68,6 +69,16 @@ impl NativeOptimizer {
         Self
     }
 }
+
+/// When sampling the collapsed density, how many warmup iterations every
+/// chain runs before any far behind the best is moved to it: the end of
+/// Stan's initial stage of warmup, before the metric is first adapted.
+const RESCUE_AT: u32 = 75;
+/// Over how many of those iterations to compare the chains' potentials.
+const RESCUE_TAIL: usize = 25;
+/// How much higher a chain's mean potential must be than the best chain's
+/// for it to count as far behind, in nats.
+const RESCUE_MARGIN: f64 = 20.0;
 
 impl Optimizer for NativeOptimizer {
     fn optimize(
@@ -124,6 +135,16 @@ impl Optimizer for NativeOptimizer {
     /// the gradient evaluations and the draws are much less correlated. The
     /// posterior is the same, but the draws for a given seed differ from
     /// Stan's.
+    ///
+    /// With a logistic trend and only additive features, the curvature at the
+    /// mode doesn't describe the posterior well, so `beta` is integrated out
+    /// instead: the sampler draws the other parameters from their marginal
+    /// posterior, then each draw's `beta` from its normal posterior given
+    /// them. A chain can settle in a much poorer mode of the marginal
+    /// posterior early in warmup, so after the first 75 warmup iterations,
+    /// any chain whose log density is far below the best chain's is moved to
+    /// the best chain's position, and a warning is logged if any chain's draws
+    /// still end up far below the best's.
     fn sample(
         &self,
         init: &InitialParams,
@@ -151,49 +172,117 @@ impl Optimizer for NativeOptimizer {
             delta,
         };
         // Seed each chain from a generator seeded with `seed`, so runs with
-        // different seeds don't share chains.
+        // different seeds don't share chains: first its sampler, then its
+        // draws of `beta` if those are integrated out.
         let mut seeds = StdRng::seed_from_u64(opts.seed.unwrap_or_else(rand::random));
-        let seeds = (0..chains).map(|_| seeds.next_u64()).collect::<Vec<_>>();
+        let seeds = (0..2 * chains)
+            .map(|_| seeds.next_u64())
+            .collect::<Vec<_>>();
+        let collapsed = Collapsed::new(data, &model);
         let whitening = Whitening::new(&model, &x0);
-        let start = whitening
-            .as_ref()
-            .map_or_else(|| x0.clone(), |w| w.phi(&x0));
-        let chains = run_chains(chains, |chain| {
+        let start = match (&collapsed, &whitening) {
+            (Some(_), _) => {
+                let trend = DELTA + model.inputs.n_changepoints;
+                [&x0[..trend], &x0[x0.len() - 1..]].concat()
+            }
+            (None, Some(w)) => w.phi(&x0),
+            (None, None) => x0.clone(),
+        };
+        // Chains on the collapsed density can settle in a much poorer mode
+        // than the others, so they all run to the end of the first stage of
+        // warmup, then any far behind the best are moved to it.
+        let rescue_at = if collapsed.is_some() {
+            RESCUE_AT.min(settings.warmup / 2)
+        } else {
+            0
+        };
+        let (collapsed_ref, whitening_ref) = (collapsed.as_ref(), whitening.as_ref());
+        let mut warmups = run_chains(chains, |chain| {
             let mut model = model.clone();
-            let rng = StdRng::seed_from_u64(seeds[chain as usize]);
+            let mut collapsed = collapsed_ref.cloned();
             let mut theta = vec![0.0; x0.len()];
-            let potential = |x: &[f64], g: &mut [f64]| match &whitening {
-                Some(w) => {
+            let potential = move |x: &[f64], g: &mut [f64]| match (&mut collapsed, whitening_ref) {
+                (Some(c), _) => c.eval(x, g),
+                (None, Some(w)) => {
                     w.theta(x, &mut theta);
                     let f = model.eval(&theta, g)?;
                     w.gradient(g);
                     Some(f)
                 }
-                None => model.eval(x, g),
+                (None, None) => model.eval(x, g),
             };
+            let rng = StdRng::seed_from_u64(seeds[chain as usize]);
             // `Error` isn't `Send`, so errors cross the thread boundary as strings.
-            let mut chain =
-                nuts::sample(potential, rng, &start, &settings).map_err(|e| e.to_string())?;
-            if let Some(w) = &whitening {
-                for draw in chain.draws.chunks_exact_mut(x0.len()) {
+            let mut warmup =
+                nuts::start(potential, rng, &start, &settings).map_err(|e| e.to_string())?;
+            warmup
+                .run(rescue_at, &settings)
+                .map_err(|e| e.to_string())?;
+            Ok(warmup)
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(Error::string)?;
+        if rescue_at > 0 {
+            let tail = RESCUE_TAIL.min(rescue_at as usize);
+            for chain in nuts::rescue(&mut warmups, tail, RESCUE_MARGIN) {
+                tracing::debug!(chain, "moved a chain far behind the best to its position");
+            }
+        }
+        let warmups: Vec<_> = warmups.into_iter().map(|w| Mutex::new(Some(w))).collect();
+        let chains = run_chains(chains, |chain| {
+            let warmup = warmups[chain as usize]
+                .lock()
+                .expect("not poisoned")
+                .take()
+                .expect("each chain runs once");
+            let mut chain_draws = warmup.finish(&settings).map_err(|e| e.to_string())?;
+            if let Some(w) = whitening_ref {
+                let mut theta = vec![0.0; x0.len()];
+                for draw in chain_draws.draws.chunks_exact_mut(x0.len()) {
                     theta.copy_from_slice(draw);
                     w.theta(&theta, draw);
                 }
             }
-            Ok(chain)
+            if let Some(collapsed) = collapsed_ref {
+                let mut collapsed = collapsed.clone();
+                let mut rng = StdRng::seed_from_u64(seeds[(chains + chain) as usize]);
+                chain_draws.draws = chain_draws
+                    .draws
+                    .chunks_exact(start.len())
+                    .flat_map(|draw| collapsed.complete(draw, &mut rng))
+                    .collect();
+            }
+            Ok(chain_draws)
         })
         .into_iter()
-        .collect::<Result<Vec<_>, _>>()
+        .collect::<Result<Vec<_>, String>>()
         .map_err(Error::string)?;
 
         for (i, c) in chains.iter().enumerate() {
             tracing::debug!(
                 chain = i,
                 whitened = whitening.is_some(),
+                collapsed = collapsed.is_some(),
                 stepsize = c.stepsize,
                 n_leapfrog = c.n_leapfrog,
                 "finished sampling"
             );
+        }
+        if collapsed.is_some() {
+            let best = chains
+                .iter()
+                .map(|c| c.mean_potential)
+                .fold(f64::INFINITY, f64::min);
+            for (i, c) in chains.iter().enumerate() {
+                let gap = c.mean_potential - best;
+                if gap > RESCUE_MARGIN {
+                    tracing::warn!(
+                        "chain {i}'s draws have a log density {gap:.0} lower on average than \
+                         the best chain's, so it may have sampled a poorer mode than the others"
+                    );
+                }
+            }
         }
         let n_draws = chains.len() * settings.samples as usize;
         let divergences: u32 = chains.iter().map(|c| c.divergences).sum();
@@ -370,6 +459,220 @@ impl Whitening {
             let sum: f64 = (0..i).map(|j| self.l[i * n + j] * grad[j]).sum();
             grad[i] = (grad[i] - sum) / self.l[i * n + i];
         }
+    }
+}
+
+/// The density with `beta` integrated out, for sampling a logistic trend with
+/// only additive features.
+///
+/// With only additive features the mean, `trend + X beta`, is linear in
+/// `beta`, so given the other parameters `beta` is normal: its precision is
+/// `H = X'X / sigma^2 + Sigma^-1` for its prior covariance `Sigma`, and its
+/// mean is `beta_hat = H^-1 X' (y - trend) / sigma^2`. Integrating it out
+/// leaves a density over `[k, m, delta, log(sigma_obs)]`: up to a constant,
+/// the joint density at `beta_hat`, divided by `sqrt(det(H))`. The sampler
+/// samples that, then draws `beta` from its normal for each draw.
+///
+/// That removes the correlations between the trend and low-order seasonality
+/// terms from what the sampler explores, which is what makes chains on the
+/// joint density so slow. Whitening (see [`Whitening`]) removes them too for
+/// linear and flat trends, for less work per step, but not for a logistic
+/// trend, whose curvature at the mode doesn't describe its posterior well.
+///
+/// With `W = Sigma^(1/2)` and the eigendecomposition `W X'X W = V Lambda V'`,
+/// `H = W^-1 V (I + Lambda / sigma^2) V' W^-1`, so with `B = W V`, `beta_hat =
+/// B (Lambda + sigma^2)^-1 B' X' (y - trend)` and
+/// `det(H) = det(Sigma)^-1 prod(1 + lambda / sigma^2)`, for any `sigma`.
+#[derive(Debug, Clone)]
+struct Collapsed<'a> {
+    inputs: Inputs<'a>,
+    /// The additive features that aren't all zero, as `(k, column)`.
+    additive: Vec<(usize, Vec<f64>)>,
+    /// `B = W V`, column-major, with a row for each of `additive`.
+    b: Vec<f64>,
+    /// The eigenvalues of `W X'X W`.
+    lambda: Vec<f64>,
+    /// Scratch space: the residuals `y - trend`, then `y - trend - X beta_hat`.
+    resid: Vec<f64>,
+    /// Scratch space: the derivative of the trend at each point with respect
+    /// to the argument of its inverse logit.
+    dtrend: Vec<f64>,
+}
+
+impl<'a> Collapsed<'a> {
+    /// The collapsed density for `model`, if it has a logistic trend and only
+    /// additive features.
+    fn new(data: &Data, model: &Model<'a>) -> Option<Self> {
+        let inputs = &model.inputs;
+        match &model.likelihood {
+            Likelihood::Direct(direct)
+                if inputs.trend_indicator == TrendIndicator::Logistic
+                    && direct.multiplicative.is_empty() => {}
+            _ => return None,
+        }
+        let additive = feature_columns(data, &data.s_a);
+        let w: Vec<f64> = additive
+            .iter()
+            .map(|(k, _)| inputs.beta_precision[*k].sqrt().recip())
+            .collect();
+        let q = additive.len();
+        let mut wxxw = nalgebra::DMatrix::zeros(q, q);
+        for i in 0..q {
+            for j in 0..=i {
+                let v = w[i] * w[j] * dot_lanes(&additive[i].1, &additive[j].1);
+                wxxw[(i, j)] = v;
+                wxxw[(j, i)] = v;
+            }
+        }
+        let eigen = nalgebra::SymmetricEigen::new(wxxw);
+        let n = inputs.y.len();
+        Some(Self {
+            inputs: inputs.clone(),
+            b: (0..q * q)
+                .map(|ji| w[ji % q] * eigen.eigenvectors[(ji % q, ji / q)])
+                .collect(),
+            // Rounding can leave the eigenvalues of a singular matrix slightly
+            // negative.
+            lambda: eigen.eigenvalues.iter().map(|l| l.max(0.0)).collect(),
+            additive,
+            resid: vec![0.0; n],
+            dtrend: vec![0.0; n],
+        })
+    }
+
+    /// The parameters at `x = [k, m, delta, log(sigma_obs)]`.
+    fn unpack<'x>(&self, x: &'x [f64]) -> Params<'x> {
+        let n_changepoints = self.inputs.n_changepoints;
+        Params {
+            k: x[K],
+            m: x[M],
+            delta: &x[DELTA..DELTA + n_changepoints],
+            beta: &[],
+            log_sigma: x[DELTA + n_changepoints],
+        }
+    }
+
+    /// Write `y - trend` and the trend's derivatives into the scratch space,
+    /// then return `B' beta_hat`, and the trend's segments.
+    fn conditional_mean(&mut self, p: &Params<'_>, sigma2: f64) -> (Vec<f64>, Segments) {
+        let inputs = &self.inputs;
+        let seg = inputs.segments(p);
+        for c in 0..=inputs.n_changepoints {
+            let (rate, offset) = (seg.rate[c], seg.offset[c]);
+            for i in inputs.segment(c) {
+                let s = inv_logit(rate * (inputs.t[i] - offset));
+                self.resid[i] = inputs.y[i] - inputs.cap[i] * s;
+                self.dtrend[i] = inputs.cap[i] * s * (1.0 - s);
+            }
+        }
+        let q = self.additive.len();
+        let xr: Vec<f64> = self
+            .additive
+            .iter()
+            .map(|(_, column)| dot_lanes(column, &self.resid))
+            .collect();
+        let c = (0..q)
+            .map(|j| dot_lanes(&self.b[j * q..(j + 1) * q], &xr) / (self.lambda[j] + sigma2))
+            .collect();
+        (c, seg)
+    }
+
+    /// `B c`: the coefficient of each of `additive`, for `c` in the
+    /// coordinates of `B`.
+    fn beta(&self, c: &[f64]) -> Vec<f64> {
+        let q = c.len();
+        let mut beta = vec![0.0; q];
+        for (j, c) in c.iter().enumerate() {
+            axpy(*c, &self.b[j * q..(j + 1) * q], &mut beta);
+        }
+        beta
+    }
+
+    /// The negative log density (up to a constant) at
+    /// `x = [k, m, delta, log(sigma_obs)]`, writing its gradient into `grad`.
+    fn eval(&mut self, x: &[f64], grad: &mut [f64]) -> Option<f64> {
+        let p = self.unpack(x);
+        let sigma2 = (2.0 * p.log_sigma).exp();
+        let (c, seg) = self.conditional_mean(&p, sigma2);
+        let beta_hat = self.beta(&c);
+        let inputs = &self.inputs;
+        let mut prior_beta = 0.0;
+        for ((k, column), beta) in self.additive.iter().zip(&beta_hat) {
+            axpy(-beta, column, &mut self.resid);
+            prior_beta += 0.5 * beta * beta * inputs.beta_precision[*k];
+        }
+        let rss = dot_lanes(&self.resid, &self.resid);
+
+        // The joint density at `beta_hat`, as in `Model::eval`. Its
+        // derivatives with respect to `beta` are zero there, so those with
+        // respect to the other parameters are the collapsed density's.
+        let n_changepoints = inputs.n_changepoints;
+        grad.fill(0.0);
+        let mut seg_grad = vec![0.0; n_changepoints + 1];
+        let mut seg_grad_t = vec![0.0; n_changepoints + 1];
+        let inv_sigma2 = 1.0 / sigma2;
+        for c in 0..=n_changepoints {
+            let (mut sg, mut sgt) = (0.0, 0.0);
+            for i in inputs.segment(c) {
+                let d = -self.resid[i] * inv_sigma2 * self.dtrend[i];
+                sg += d;
+                sgt += d * inputs.t[i];
+            }
+            seg_grad[c] = sg;
+            seg_grad_t[c] = sgt;
+        }
+        trend_gradient(inputs, &seg, &seg_grad, &seg_grad_t, grad);
+        let mut f = (p.k * p.k + p.m * p.m) / 50.0 + 2.0 * sigma2 + prior_beta;
+        grad[K] += p.k / 25.0;
+        grad[M] += p.m / 25.0;
+        for (g, &d) in grad[DELTA..].iter_mut().zip(p.delta) {
+            f += d.abs() * inputs.inv_tau;
+            *g += sign(d) * inputs.inv_tau;
+        }
+        let n = inputs.y.len() as f64;
+        let jacobian = if inputs.jacobian { 1.0 } else { 0.0 };
+        f += n * p.log_sigma + rss / (2.0 * sigma2) - jacobian * p.log_sigma;
+        let mut grad_log_sigma = n + 4.0 * sigma2 - rss / sigma2 - jacobian;
+        // And log(det(H)) / 2, up to a constant.
+        for l in &self.lambda {
+            f += 0.5 * (l / sigma2).ln_1p();
+            grad_log_sigma -= l / (l + sigma2);
+        }
+        grad[DELTA + n_changepoints] = grad_log_sigma;
+
+        (f.is_finite() && grad.iter().all(|g| g.is_finite())).then_some(f)
+    }
+
+    /// A draw of every parameter: those in `x = [k, m, delta,
+    /// log(sigma_obs)]`, and `beta` drawn from its normal given them. The
+    /// coefficients of features that are all zero only have their priors, so
+    /// are drawn from those.
+    fn complete<R: Rng>(&mut self, x: &[f64], rng: &mut R) -> Vec<f64> {
+        let p = self.unpack(x);
+        let sigma2 = (2.0 * p.log_sigma).exp();
+        let (c, _) = self.conditional_mean(&p, sigma2);
+        // beta = B z, where z ~ normal(c, sigma^2 / (Lambda + sigma^2)).
+        let normal = Normal::standard();
+        let z: Vec<f64> = c
+            .iter()
+            .zip(&self.lambda)
+            .map(|(c, l)| c + rng.sample(normal) * (sigma2 / (l + sigma2)).sqrt())
+            .collect();
+        let mut beta: Vec<f64> = self
+            .inputs
+            .beta_precision
+            .iter()
+            .map(|prec| rng.sample(normal) / prec.sqrt())
+            .collect();
+        for ((k, _), b) in self.additive.iter().zip(self.beta(&z)) {
+            beta[*k] = b;
+        }
+        let trend = DELTA + self.inputs.n_changepoints;
+        let mut draw = Vec::with_capacity(self.inputs.n_params());
+        draw.extend_from_slice(&x[..trend]);
+        draw.extend(beta);
+        draw.push(x[trend]);
+        draw
     }
 }
 
@@ -1160,7 +1463,7 @@ impl Direct {
     /// Compute the residual sum of squares directly, adding
     /// d(rss / (2 sigma^2))/d(theta) to `grad`.
     fn rss(&mut self, inputs: &Inputs<'_>, p: &Params<'_>, sigma2: f64, grad: &mut [f64]) -> f64 {
-        let (t, t_change) = (inputs.t, inputs.t_change);
+        let t = inputs.t;
         let (trend_indicator, n_changepoints) = (inputs.trend_indicator, inputs.n_changepoints);
         let Self {
             additive,
@@ -1256,45 +1559,60 @@ impl Direct {
             grad_beta[*k] += dot_lanes(col, xm_at);
         }
 
-        // Back-propagate through the per-segment coefficients.
-        let (grad_k, rest) = grad
-            .split_first_mut()
-            .expect("grad has at least 3 elements");
-        let (grad_m, rest) = rest
-            .split_first_mut()
-            .expect("grad has at least 3 elements");
-        let grad_delta = &mut rest[..n_changepoints];
-        match trend_indicator {
-            TrendIndicator::Flat => *grad_m += seg_grad.iter().sum::<f64>(),
-            TrendIndicator::Linear => {
-                linear_trend_gradient(t_change, &seg_grad_t, &seg_grad, grad_k, grad_m, grad_delta);
-            }
-            TrendIndicator::Logistic => {
-                // Adjoints of each segment's rate and offset.
-                let mut rate_adj: Vec<f64> = (0..=n_changepoints)
-                    .map(|c| seg_grad_t[c] - seg.offset[c] * seg_grad[c])
-                    .collect();
-                let mut offset_adj: Vec<f64> = (0..=n_changepoints)
-                    .map(|c| -seg.rate[c] * seg_grad[c])
-                    .collect();
-                for j in (0..n_changepoints).rev() {
-                    // offset[j + 1] = offset[j] + gamma, where
-                    // gamma = (t_change[j] - offset[j]) * (1 - rate[j] / rate[j + 1]).
-                    let gamma_adj = offset_adj[j + 1];
-                    let dist = t_change[j] - seg.offset[j];
-                    let (r0, r1) = (seg.rate[j], seg.rate[j + 1]);
-                    offset_adj[j] += gamma_adj * (r0 / r1);
-                    rate_adj[j] -= gamma_adj * dist / r1;
-                    rate_adj[j + 1] += gamma_adj * dist * r0 / (r1 * r1);
-                    // rate[j + 1] = rate[j] + delta[j].
-                    grad_delta[j] += rate_adj[j + 1];
-                    rate_adj[j] += rate_adj[j + 1];
-                }
-                *grad_k += rate_adj[0];
-                *grad_m += offset_adj[0];
-            }
-        }
+        trend_gradient(inputs, &seg, &seg_grad, &seg_grad_t, grad);
         rss
+    }
+}
+
+/// Back-propagate the derivatives of the objective with respect to the
+/// trend's linear predictor (for a logistic trend, the argument of the
+/// inverse logit), summed over each segment's points (`seg_grad`) and
+/// weighted by each point's `t` (`seg_grad_t`), to `k`, `m` and the
+/// changepoints, adding them to `grad`.
+fn trend_gradient(
+    inputs: &Inputs<'_>,
+    seg: &Segments,
+    seg_grad: &[f64],
+    seg_grad_t: &[f64],
+    grad: &mut [f64],
+) {
+    let (t_change, n_changepoints) = (inputs.t_change, inputs.n_changepoints);
+    let (grad_k, rest) = grad
+        .split_first_mut()
+        .expect("grad has at least 3 elements");
+    let (grad_m, rest) = rest
+        .split_first_mut()
+        .expect("grad has at least 3 elements");
+    let grad_delta = &mut rest[..n_changepoints];
+    match inputs.trend_indicator {
+        TrendIndicator::Flat => *grad_m += seg_grad.iter().sum::<f64>(),
+        TrendIndicator::Linear => {
+            linear_trend_gradient(t_change, seg_grad_t, seg_grad, grad_k, grad_m, grad_delta);
+        }
+        TrendIndicator::Logistic => {
+            // Adjoints of each segment's rate and offset.
+            let mut rate_adj: Vec<f64> = (0..=n_changepoints)
+                .map(|c| seg_grad_t[c] - seg.offset[c] * seg_grad[c])
+                .collect();
+            let mut offset_adj: Vec<f64> = (0..=n_changepoints)
+                .map(|c| -seg.rate[c] * seg_grad[c])
+                .collect();
+            for j in (0..n_changepoints).rev() {
+                // offset[j + 1] = offset[j] + gamma, where
+                // gamma = (t_change[j] - offset[j]) * (1 - rate[j] / rate[j + 1]).
+                let gamma_adj = offset_adj[j + 1];
+                let dist = t_change[j] - seg.offset[j];
+                let (r0, r1) = (seg.rate[j], seg.rate[j + 1]);
+                offset_adj[j] += gamma_adj * (r0 / r1);
+                rate_adj[j] -= gamma_adj * dist / r1;
+                rate_adj[j + 1] += gamma_adj * dist * r0 / (r1 * r1);
+                // rate[j + 1] = rate[j] + delta[j].
+                grad_delta[j] += rate_adj[j + 1];
+                rate_adj[j] += rate_adj[j + 1];
+            }
+            *grad_k += rate_adj[0];
+            *grad_m += offset_adj[0];
+        }
     }
 }
 
@@ -1833,7 +2151,7 @@ where
 mod test {
     use super::*;
     use crate::positive_float::PositiveFloat;
-    use augurs_testing::assert_all_close;
+    use augurs_testing::{assert_all_close, assert_approx_eq};
 
     /// Deterministic pseudo-random numbers in `[-1, 1)`.
     fn noise(n: usize, seed: u64) -> Vec<f64> {
@@ -2004,6 +2322,135 @@ mod test {
         // Only projected likelihoods are whitened.
         let logistic = data(TrendIndicator::Logistic, false);
         assert!(Whitening::new(&Model::new(&logistic, true).unwrap(), &X).is_none());
+    }
+
+    /// `beta`'s conditional precision `H` and mean `beta_hat` at the
+    /// parameters `x` (with any `beta`), computed directly from the data.
+    fn conditional_beta(
+        data: &Data,
+        model: &Model<'_>,
+        x: &[f64],
+    ) -> (nalgebra::DMatrix<f64>, nalgebra::DVector<f64>) {
+        let inputs = &model.inputs;
+        let p = inputs.unpack(x);
+        let sigma2 = (2.0 * p.log_sigma).exp();
+        let (n, k) = (inputs.y.len(), inputs.n_regressors);
+        let xa =
+            nalgebra::DMatrix::from_fn(n, k, |i, j| data.X[i * k + j] * f64::from(data.s_a[j]));
+        let resid = nalgebra::DVector::from_iterator(
+            n,
+            inputs.y.iter().zip(inputs.trend(&p)).map(|(y, t)| y - t),
+        );
+        let h = xa.transpose() * &xa / sigma2
+            + nalgebra::DMatrix::from_diagonal(&nalgebra::DVector::from_column_slice(
+                &inputs.beta_precision,
+            ));
+        let beta_hat = h
+            .clone()
+            .cholesky()
+            .unwrap()
+            .solve(&(xa.transpose() * resid / sigma2));
+        (h, beta_hat)
+    }
+
+    /// The collapsed density is the joint density at `beta`'s conditional
+    /// mean, divided by the square root of the determinant of its
+    /// conditional precision, up to a constant.
+    #[test]
+    fn collapsed_density_integrates_out_beta() {
+        // Only a logistic trend with only additive features is collapsed.
+        for (trend, multiplicative) in [
+            (TrendIndicator::Logistic, true),
+            (TrendIndicator::Linear, false),
+        ] {
+            let data = data(trend, multiplicative);
+            assert!(Collapsed::new(&data, &Model::new(&data, true).unwrap()).is_none());
+        }
+
+        let data = data(TrendIndicator::Logistic, false);
+        let mut model = Model::new(&data, true).unwrap();
+        let mut collapsed = Collapsed::new(&data, &model).unwrap();
+        let log_det_prior: f64 = model.inputs.beta_precision.iter().map(|p| p.ln()).sum();
+        let mut joint = X.to_vec();
+        for log_sigma in [-1.5, 0.5] {
+            joint[9] = log_sigma;
+            let x = [&joint[..5], &joint[9..]].concat();
+            let (h, beta_hat) = conditional_beta(&data, &model, &joint);
+            joint[5..9].copy_from_slice(beta_hat.as_slice());
+            let mut joint_grad = vec![0.0; joint.len()];
+            let f_joint = model.eval(&joint, &mut joint_grad).unwrap();
+            // `beta_hat` maximizes the joint density.
+            assert_all_close(&joint_grad[5..9], &[0.0; 4]);
+            let mut grad = vec![0.0; x.len()];
+            let f = collapsed.eval(&x, &mut grad).unwrap();
+            let log_det = 2.0 * h.cholesky().unwrap().l().diagonal().map(f64::ln).sum();
+            assert_approx_eq!(f, f_joint + 0.5 * (log_det - log_det_prior), 1e-9);
+
+            let mut scratch = vec![0.0; x.len()];
+            for i in 0..x.len() {
+                let step = 1e-6;
+                let (mut lo, mut hi) = (x.clone(), x.clone());
+                lo[i] -= step;
+                hi[i] += step;
+                let fd = (collapsed.eval(&hi, &mut scratch).unwrap()
+                    - collapsed.eval(&lo, &mut scratch).unwrap())
+                    / (2.0 * step);
+                assert!(
+                    (fd - grad[i]).abs() <= 1e-5 * fd.abs().max(1.0),
+                    "log_sigma = {log_sigma}, param {i}: analytic {} vs numeric {fd}",
+                    grad[i],
+                );
+            }
+        }
+    }
+
+    /// Draws of `beta` given the other parameters have its conditional mean
+    /// and covariance, and the coefficients of features that are all zero
+    /// are drawn from their priors.
+    #[test]
+    fn collapsed_draws_beta_from_its_conditional() {
+        let mut data = data(TrendIndicator::Logistic, false);
+        for row in data.X.as_chunks_mut::<4>().0 {
+            row[2] = 0.0;
+        }
+        let model = Model::new(&data, true).unwrap();
+        let mut collapsed = Collapsed::new(&data, &model).unwrap();
+        let x = [&X[..5], &X[9..]].concat();
+        let (h, beta_hat) = conditional_beta(&data, &model, &X);
+        // Whiten the draws of the other coefficients by `H`, so they should
+        // be independent standard normals; and scale the third's by its prior.
+        let active = [0, 1, 3];
+        let h = h.select_rows(&active).select_columns(&active);
+        let l = h.cholesky().unwrap().l();
+        let mut rng = StdRng::seed_from_u64(1);
+        let n_draws = 4000;
+        let mut z = nalgebra::DMatrix::zeros(4, n_draws);
+        for d in 0..n_draws {
+            let draw = collapsed.complete(&x, &mut rng);
+            assert_eq!([&draw[..5], &draw[9..]].concat(), x);
+            let diff = nalgebra::DVector::from_iterator(
+                3,
+                active.iter().map(|&k| draw[5 + k] - beta_hat[k]),
+            );
+            z.view_mut((0, d), (3, 1))
+                .copy_from(&(l.transpose() * diff));
+            z[(3, d)] = draw[7] / 0.5;
+        }
+        let mean = z.column_mean();
+        let centered = &z - &mean * nalgebra::RowDVector::from_element(n_draws, 1.0);
+        let cov = &centered * centered.transpose() / (n_draws - 1) as f64;
+        // About 5 standard errors.
+        for i in 0..4 {
+            assert!(mean[i].abs() < 0.08, "mean {i}: {}", mean[i]);
+            for j in 0..4 {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (cov[(i, j)] - expected).abs() < 0.1,
+                    "cov {i}, {j}: {}",
+                    cov[(i, j)]
+                );
+            }
+        }
     }
 
     #[test]

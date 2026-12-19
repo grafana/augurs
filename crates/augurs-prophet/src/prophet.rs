@@ -1347,6 +1347,51 @@ mod test_fit {
         );
     }
 
+    /// With a logistic trend and only additive features, `beta` is integrated
+    /// out while sampling, so the chains mix: without that, about 95% of these
+    /// draws hit the maximum tree depth. With this seed, one chain then settles
+    /// in a poorer mode early in warmup, with a larger `sigma_obs`, and is
+    /// moved to the best chain, so all the chains agree.
+    #[test]
+    fn fit_mcmc_logistic() {
+        let train = daily_univariate_ts();
+        let train = train.clone().with_cap(vec![80.0; train.len()]).unwrap();
+        let opts = ProphetOptions {
+            growth: GrowthType::Logistic,
+            ..Default::default()
+        };
+        let mut mcmc = Prophet::new(opts, NativeOptimizer::new());
+        let sample_opts = SampleOpts {
+            warmup: Some(150),
+            samples: Some(50),
+            seed: Some(1),
+            ..Default::default()
+        };
+        mcmc.fit_mcmc(train, sample_opts).unwrap();
+        let samples = mcmc.samples.as_ref().unwrap();
+        assert_eq!(samples.len(), 200);
+        assert!(
+            samples.max_treedepth_hits < 20,
+            "{} draws hit the maximum tree depth",
+            samples.max_treedepth_hits
+        );
+        let sigma: Vec<f64> = samples
+            .sigma_obs
+            .as_chunks::<50>()
+            .0
+            .iter()
+            .map(|chain| chain.iter().map(|s| **s).sum::<f64>() / 50.0)
+            .collect();
+        let (lo, hi) = (
+            sigma.iter().copied().nanmin(true),
+            sigma.iter().copied().nanmax(true),
+        );
+        assert!(
+            hi < 1.1 * lo,
+            "the chains' mean sigma_obs differ: {sigma:?}"
+        );
+    }
+
     // Regression test for https://github.com/grafana/augurs/issues/209.
     #[test]
     fn fit_with_nans() {
