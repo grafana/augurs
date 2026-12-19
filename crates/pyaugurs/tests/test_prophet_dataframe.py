@@ -59,7 +59,10 @@ def test_predict_without_data_follows_fit():
     df = regressor_df()
     model = Prophet().fit(df)
     assert isinstance(model.predict(), pd.DataFrame)
-    assert isinstance(Prophet.from_json(model.to_json()).predict(), pd.DataFrame)
+    loaded = Prophet.from_json(model.to_json()).predict()
+    assert isinstance(loaded, pd.DataFrame)
+    # In the same order of columns.
+    assert list(loaded.columns) == list(model.predict().columns)
     # Data given to `predict` decides.
     assert isinstance(model.predict({"ds": df["ds"].to_numpy()}), dict)
 

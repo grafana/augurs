@@ -66,7 +66,10 @@ pub struct Prophet<O> {
     component_modes: Option<Modes>,
 
     /// The component columns used for training.
-    #[cfg_attr(feature = "serde", serde(skip))]
+    ///
+    /// Kept for [`Prophet::has_components`]; optional when deserializing so
+    /// that models stored before it was can be loaded.
+    #[cfg_attr(feature = "serde", serde(default))]
     train_component_columns: Option<ComponentColumns>,
 
     /// The names of the holidays that were seen in the training data.
@@ -1238,7 +1241,7 @@ mod test_serde {
 
     use crate::{
         testdata::{daily_univariate_ts, train_test_splitn},
-        Error, Holiday, HolidayOccurrence, NativeOptimizer, PredictionData, Prophet,
+        Error, FeatureMode, Holiday, HolidayOccurrence, NativeOptimizer, PredictionData, Prophet,
         ProphetOptions, Regressor, Seasonality, TimestampSeconds,
     };
 
@@ -1322,6 +1325,9 @@ mod test_serde {
 
         let json = serde_json::to_value(&prophet).unwrap();
         let restored: Prophet<NativeOptimizer> = serde_json::from_value(json.clone()).unwrap();
+        for mode in [FeatureMode::Additive, FeatureMode::Multiplicative] {
+            assert_eq!(restored.has_components(mode), prophet.has_components(mode));
+        }
         assert_all_close(
             &restored.predict(future()).unwrap().yhat.point,
             &expected.yhat.point,
