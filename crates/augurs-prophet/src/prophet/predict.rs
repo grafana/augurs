@@ -6,6 +6,7 @@ use rand::{distr::Uniform, rngs::SmallRng, Rng, RngExt};
 use statrs::distribution::{ContinuousCDF, Laplace, Normal, Poisson};
 
 use crate::{
+    features::DistinctRows,
     optimizer::{OptimizedParams, Samples},
     Error, GrowthType, PredictionData, Prophet, TimestampSeconds,
 };
@@ -409,12 +410,18 @@ impl<O> Prophet<O> {
                 .iter()
                 .map(|beta| coefficients(mask, beta, scale))
                 .collect_vec();
-            let (mut lower, mut upper) = (vec![0.0; n], vec![0.0; n]);
+            // A component's values only depend on its features, so its
+            // interval is the same at every point with the same features.
+            let columns = izip!(&features.data, mask)
+                .filter(|(_, &m)| m != 0)
+                .map(|(column, _)| column.as_slice())
+                .collect_vec();
+            let rows = DistinctRows::new(&columns, n);
+            let (mut lower, mut upper) = (vec![0.0; rows.len()], vec![0.0; rows.len()]);
             let mut bounds = Bounds::new(lower_p, upper_p);
             let mut values = vec![0.0; BLOCK * n_draws];
             let mut at_point = vec![0.0; n_draws];
-            let rows = (0..n).collect_vec();
-            for block in rows.chunks(BLOCK) {
+            for (b, block) in rows.first.chunks(BLOCK).enumerate() {
                 // The values of each draw in turn, then each point's.
                 for (d, coef) in coefs.iter().enumerate() {
                     weighted_sum(
@@ -428,11 +435,12 @@ impl<O> Prophet<O> {
                     for (d, v) in at_point.iter_mut().enumerate() {
                         *v = values[d * BLOCK + j];
                     }
-                    (lower[i], upper[i]) = bounds.next(&mut at_point, p.point[i]);
+                    let r = b * BLOCK + j;
+                    (lower[r], upper[r]) = bounds.next(&mut at_point, p.point[i]);
                 }
             }
-            p.lower = Some(lower);
-            p.upper = Some(upper);
+            p.lower = Some(rows.of_row.iter().map(|&r| lower[r as usize]).collect());
+            p.upper = Some(rows.of_row.iter().map(|&r| upper[r as usize]).collect());
         };
         set(&columns.additive, true, &mut components.additive);
         set(
@@ -1024,15 +1032,95 @@ fn at_rank(samples: &mut [f64], rank: f64) -> f64 {
 
 #[cfg(test)]
 mod test {
+    use std::f64::consts::TAU;
+
     use augurs_testing::{assert_all_close, assert_approx_eq};
     use itertools::Itertools;
     use rand::{rngs::SmallRng, RngExt, SeedableRng};
 
     use crate::{
-        optimizer::{mock_optimizer::MockOptimizer, OptimizedParams},
+        optimizer::{mock_optimizer::MockOptimizer, OptimizedParams, Samples},
         testdata::{daily_univariate_ts, train_test_splitn},
-        IncludeHistory, NativeOptimizer, Prophet, ProphetOptions,
+        IncludeHistory, NativeOptimizer, Prophet, ProphetOptions, TrainingData,
     };
+
+    /// With MCMC draws, each component's interval is computed once for each
+    /// distinct row of its features. Check them against the percentiles of
+    /// each draw's component, with more distinct rows than fit in a block.
+    #[test]
+    fn component_intervals_at_distinct_rows() {
+        // 15 days of 5-minute data, with daily and weekly seasonality: the
+        // features repeat every week, so 2016 rows are distinct.
+        let n = 15 * 288;
+        let ds = (0..n).map(|i| 1_700_000_000 + 300 * i as i64).collect_vec();
+        let y = (0..n)
+            .map(|i| {
+                let day = i as f64 / 288.0;
+                10.0 + day / 7.0 + (day * TAU).sin() + 0.5 * (day / 7.0 * TAU).cos()
+            })
+            .collect_vec();
+        let opts = ProphetOptions {
+            uncertainty_samples: 20,
+            ..Default::default()
+        };
+        let mut prophet = Prophet::new(opts, NativeOptimizer::new());
+        prophet
+            .fit(TrainingData::new(ds, y).unwrap(), Default::default())
+            .unwrap();
+        let params = prophet.optimized.clone().unwrap();
+        let mut rng = SmallRng::seed_from_u64(1);
+        let betas = (0..20)
+            .map(|_| {
+                params
+                    .beta
+                    .iter()
+                    .map(|b| b * (0.5 + rng.random::<f64>()))
+                    .collect_vec()
+            })
+            .collect_vec();
+        let per_draw = betas
+            .iter()
+            .map(|beta| {
+                prophet.optimized = Some(OptimizedParams {
+                    beta: beta.clone(),
+                    ..params.clone()
+                });
+                prophet.predict_with(None, false).unwrap()
+            })
+            .collect_vec();
+        prophet.optimized = Some(params.clone());
+        prophet.samples = Some(Samples {
+            k: vec![params.k; 20],
+            m: vec![params.m; 20],
+            sigma_obs: vec![params.sigma_obs; 20],
+            delta: vec![params.delta.clone(); 20],
+            beta: betas,
+            divergences: 0,
+            max_treedepth_hits: 0,
+        });
+        let predictions = prophet.predict(None).unwrap();
+        for name in ["daily", "weekly"] {
+            let interval = &predictions.seasonalities[name];
+            let (lower, upper) = (
+                interval.lower.as_ref().unwrap(),
+                interval.upper.as_ref().unwrap(),
+            );
+            for i in 0..n {
+                let mut values = per_draw
+                    .iter()
+                    .map(|p| p.seasonalities[name].point[i])
+                    .collect_vec();
+                values.sort_by(f64::total_cmp);
+                // The 10th and 90th percentiles of 20 values, as numpy computes them.
+                let at = |rank: f64| {
+                    let lo = rank.floor() as usize;
+                    values[lo] + (values[lo + 1] - values[lo]) * (rank - lo as f64)
+                };
+                assert_approx_eq!(lower[i], at(0.1 * 19.0), 1e-9);
+                assert_approx_eq!(upper[i], at(0.9 * 19.0), 1e-9);
+            }
+        }
+    }
 
     #[test]
     fn piecewise_linear() {
