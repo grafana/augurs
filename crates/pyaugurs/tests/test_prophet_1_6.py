@@ -8,6 +8,7 @@ import pytest
 prophet = pytest.importorskip("prophet")
 pd = pytest.importorskip("pandas")
 
+import augurs  # noqa: E402
 from augurs import Prophet  # noqa: E402
 from test_prophet_holidays import assert_matches, daily_df  # noqa: E402
 
@@ -94,3 +95,91 @@ def test_errors_match_prophet(build, match):
     for model in [prophet.Prophet, Prophet]:
         with pytest.raises(ValueError, match=match):
             build(model)
+
+
+def regressor_df():
+    # As in Prophet's tests: y follows a random walk, the regressor.
+    rng = np.random.default_rng(12345)
+    n = 90
+    reg = rng.normal(0, 0.5, n).cumsum()
+    y = 0.5 * reg + rng.normal(0, 0.25, n)
+    return pd.DataFrame({"ds": pd.date_range("2020-01-01", periods=n, freq="D"), "y": y, "reg": reg})
+
+
+def fit_with_predictor(model, regressor_predictor=True):
+    model.add_regressor("reg", regressor_predictor=regressor_predictor)
+    # The same optimizer settings for Prophet and augurs, and their
+    # regressor models, so that only how they use the forecast can differ.
+    return model.fit(regressor_df().iloc[:70], algorithm="LBFGS", iter=10_000)
+
+
+def prophet_model(**kwargs):
+    """Prophet, optimizing with augurs.
+
+    This data's likelihood is flat enough that where optimizers stop varies:
+    Stan's and augurs' fits differ by up to 0.14, and even Prophet's and
+    augurs' with the same optimizer, without a regressor model, by up to 0.04.
+    Mistakes in using the regressor's forecast would differ by more.
+    """
+    augurs.register_prophet_backend()
+    return prophet.Prophet(stan_backend="AUGURS", **kwargs)
+
+
+def test_regressor_predictor_matches_prophet():
+    stan_model = fit_with_predictor(prophet_model())
+    native_model = fit_with_predictor(Prophet())
+    # The history and 20 days after it, without the regressor.
+    stan = stan_model.predict(stan_model.make_future_dataframe(periods=20))
+    native = native_model.predict(native_model.make_future_dataframe(periods=20))
+    assert_matches(native, stan, ["yhat", "trend", "reg", "extra_regressors_additive"], atol=0.05)
+    # The regressor's forecast widens the intervals after the history as much.
+    width = lambda f: (f["yhat_upper"] - f["yhat_lower"]).to_numpy()[70:]
+    np.testing.assert_allclose(width(native), width(stan), rtol=0.15)
+    base = Prophet().add_regressor("reg").fit(regressor_df().iloc[:70])
+    assert width(native).mean() > 1.5 * width(base.predict(regressor_df())).mean()
+
+
+def test_regressor_predictor_dates_in_any_order():
+    model = fit_with_predictor(Prophet(uncertainty_samples=0))
+    # The last 10 days of the history and 20 after it.
+    future = regressor_df().iloc[60:][["ds"]]
+    expected = model.predict(future)
+    pd.testing.assert_frame_equal(model.predict(future.sample(frac=1, random_state=0)), expected)
+    # A ds index next to the ds column is fine too.
+    pd.testing.assert_frame_equal(model.predict(future.set_index("ds", drop=False)), expected)
+
+
+def test_regressor_predictor_options():
+    future = regressor_df().iloc[70:][["ds"]]
+    options = {"growth": "flat", "weekly_seasonality": False}
+    stan = fit_with_predictor(prophet_model(uncertainty_samples=0), options).predict(future)
+    native = fit_with_predictor(Prophet(uncertainty_samples=0), options).predict(future)
+    assert_matches(native, stan, ["yhat", "reg"], atol=0.05)
+    # As in Prophet, a false value, an empty dict included, forecasts nothing.
+    for model in [prophet_model, Prophet]:
+        for value in [False, {}]:
+            fitted = fit_with_predictor(model(), value)
+            with pytest.raises(ValueError, match="Regressor 'reg' missing from dataframe"):
+                fitted.predict(future)
+    with pytest.raises(TypeError, match="unexpected keyword argument 'tau'"):
+        Prophet().add_regressor("reg", regressor_predictor={"tau": 1.0})
+    with pytest.raises(NotImplementedError, match="mcmc_samples"):
+        Prophet().add_regressor("reg", regressor_predictor={"mcmc_samples": 10})
+
+
+def test_regressor_predictor_round_trip():
+    model = fit_with_predictor(Prophet(uncertainty_samples=0))
+    future = regressor_df().iloc[60:][["ds"]]
+    expected = model.predict(future)
+    pd.testing.assert_frame_equal(Prophet.from_json(model.to_json()).predict(future), expected)
+    # Without the history, the regressor's model is stored without its own
+    # too, and the days after the history can still be predicted.
+    json = model.to_json(include_history=False)
+    assert '"history"' not in json
+    loaded = Prophet.from_json(json)
+    after = future["ds"] > "2020-03-10"
+    pd.testing.assert_frame_equal(
+        loaded.predict(future[after]), expected[after.to_numpy()].reset_index(drop=True)
+    )
+    with pytest.raises(RuntimeError, match="no training history"):
+        loaded.predict(future)

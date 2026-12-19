@@ -437,6 +437,27 @@ impl Optimizer for Arc<dyn Optimizer> {
     }
 }
 
+/// Delegates to the referenced optimizer, so that one can fit several models.
+impl<O: Optimizer + ?Sized> Optimizer for &O {
+    fn optimize(
+        &self,
+        init: &InitialParams,
+        data: &Data,
+        opts: &OptimizeOpts,
+    ) -> Result<OptimizedParams, Error> {
+        (**self).optimize(init, data, opts)
+    }
+
+    fn sample(
+        &self,
+        init: &InitialParams,
+        data: &Data,
+        opts: &SampleOpts,
+    ) -> Result<Samples, Error> {
+        (**self).sample(init, data, opts)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod mock_optimizer {
     use std::cell::RefCell;

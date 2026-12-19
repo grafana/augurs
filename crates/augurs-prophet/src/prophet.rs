@@ -45,6 +45,14 @@ pub struct Prophet<O> {
     /// Custom seasonalities.
     seasonalities: BTreeMap<String, Seasonality>,
 
+    /// The fitted models forecasting the regressors that have one; see
+    /// [`Regressor::with_predictor`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    regressor_predictors: BTreeMap<String, Prophet<()>>,
+
     // TODO: move all of the below into a separate struct.
     // That way we minimize the number of fields in this struct
     // and the number of permutations of optional fields,
@@ -116,6 +124,7 @@ impl<O> Prophet<O> {
             opts,
             regressors: BTreeMap::new(),
             seasonalities: BTreeMap::new(),
+            regressor_predictors: BTreeMap::new(),
             scales: None,
             changepoints: None,
             changepoints_t: None,
@@ -217,20 +226,12 @@ impl<O> Prophet<O> {
         else {
             return Err(Error::ModelNotFit);
         };
-        let df = match data.into() {
-            Some(data) => {
-                let training_data = TrainingData {
-                    n: data.n,
-                    ds: data.ds,
-                    y: vec![],
-                    cap: data.cap,
-                    floor: data.floor,
-                    seasonality_conditions: data.seasonality_conditions,
-                    x: data.x,
-                };
-                self.setup_dataframe(training_data, Some(scales.clone()))?.0
+        let (df, regressor_draws) = match data.into() {
+            Some(mut data) => {
+                let regressor_draws = self.predict_regressors(&mut data, scales)?;
+                (self.setup_prediction_data(data, scales)?, regressor_draws)
             }
-            None => self.history.clone().ok_or(Error::MissingHistory)?,
+            None => (self.history.clone().ok_or(Error::MissingHistory)?, vec![]),
         };
 
         let mut trend = self.predict_trend(
@@ -261,18 +262,11 @@ impl<O> Prophet<O> {
         };
 
         if self.opts.uncertainty_samples > 0 {
-            let draws = match &self.samples {
-                Some(samples) => (0..samples.len()).map(|i| samples.draw(i)).collect(),
-                None => vec![],
-            };
             self.predict_uncertainty(
                 &df,
                 &features,
-                if draws.is_empty() {
-                    std::slice::from_ref(params)
-                } else {
-                    &draws
-                },
+                &self.param_draws(params),
+                &regressor_draws,
                 changepoints_t,
                 &mut yhat,
                 &mut trend,
@@ -353,6 +347,24 @@ impl<O> Prophet<O> {
         self.opts.interval_width = interval_width;
     }
 
+    /// Prepare `data` to predict on.
+    fn setup_prediction_data(
+        &self,
+        data: PredictionData,
+        scales: &Scales,
+    ) -> Result<ProcessedData, Error> {
+        let data = TrainingData {
+            n: data.n,
+            ds: data.ds,
+            y: vec![],
+            cap: data.cap,
+            floor: data.floor,
+            seasonality_conditions: data.seasonality_conditions,
+            x: data.x,
+        };
+        Ok(self.setup_dataframe(data, Some(scales.clone()))?.0)
+    }
+
     fn infer_freq(history_dates: &[TimestampSeconds]) -> Result<TimestampSeconds, Error> {
         const INFER_N: usize = 5;
         let get_tried = || {
@@ -388,12 +400,14 @@ impl<O> Prophet<O> {
     }
 }
 
-impl<O: Optimizer + 'static> Prophet<O> {
-    pub(crate) fn into_dyn_optimizer(self) -> Prophet<Arc<dyn Optimizer + 'static>> {
+impl<O> Prophet<O> {
+    /// The model with its optimizer replaced by `f` of it.
+    fn map_optimizer<P>(self, f: impl FnOnce(O) -> P) -> Prophet<P> {
         Prophet {
-            optimizer: Arc::new(self.optimizer),
+            optimizer: f(self.optimizer),
             opts: self.opts,
             regressors: self.regressors,
+            regressor_predictors: self.regressor_predictors,
             optimized: self.optimized,
             samples: self.samples,
             changepoints: self.changepoints,
@@ -407,6 +421,12 @@ impl<O: Optimizer + 'static> Prophet<O> {
             train_holiday_names: self.train_holiday_names,
             train_component_columns: self.train_component_columns,
         }
+    }
+}
+
+impl<O: Optimizer + 'static> Prophet<O> {
+    pub(crate) fn into_dyn_optimizer(self) -> Prophet<Arc<dyn Optimizer + 'static>> {
+        self.map_optimizer(|o| Arc::new(o) as Arc<dyn Optimizer>)
     }
 
     /// Create a new `ProphetForecaster` from this Prophet model.
@@ -425,6 +445,7 @@ impl<O: Optimizer + 'static> Prophet<O> {
 impl<O: Optimizer> Prophet<O> {
     /// Fit the Prophet model to some training data.
     pub fn fit(&mut self, data: TrainingData, mut opts: OptimizeOpts) -> Result<(), Error> {
+        let regressor_predictors = self.fit_regressor_predictors(&data, &opts)?;
         let preprocessed = self.preprocess(data)?;
         let init = preprocessed.calculate_initial_params(&self.opts)?;
         if opts.jacobian.is_none() {
@@ -440,6 +461,7 @@ impl<O: Optimizer> Prophet<O> {
         };
         self.optimized = Some(optimized);
         self.samples = None;
+        self.regressor_predictors = regressor_predictors;
         self.history = Some(preprocessed.history);
         self.history_dates = Some(preprocessed.history_dates);
         self.init = Some(init);
@@ -457,6 +479,8 @@ impl<O: Optimizer> Prophet<O> {
     /// `n / 2` sampling iterations each: set [`SampleOpts::warmup`] and
     /// [`SampleOpts::samples`] to `n / 2` to do the same.
     pub fn fit_mcmc(&mut self, data: TrainingData, opts: SampleOpts) -> Result<(), Error> {
+        let regressor_predictors =
+            self.fit_regressor_predictors(&data, &OptimizeOpts::default())?;
         let preprocessed = self.preprocess(data)?;
         let init = preprocessed.calculate_initial_params(&self.opts)?;
         let (optimized, samples) = match self.constant_fit(&preprocessed, &init) {
@@ -475,10 +499,37 @@ impl<O: Optimizer> Prophet<O> {
         };
         self.optimized = Some(optimized);
         self.samples = samples;
+        self.regressor_predictors = regressor_predictors;
         self.history = Some(preprocessed.history);
         self.history_dates = Some(preprocessed.history_dates);
         self.init = Some(init);
         Ok(())
+    }
+
+    /// Fit a model to each regressor that has [`Regressor::with_predictor`]
+    /// options, from all its training values, as Prophet does.
+    fn fit_regressor_predictors(
+        &self,
+        data: &TrainingData,
+        opts: &OptimizeOpts,
+    ) -> Result<BTreeMap<String, Prophet<()>>, Error> {
+        let mut predictors = BTreeMap::new();
+        for (name, regressor) in &self.regressors {
+            let Some(predictor_opts) = &regressor.predictor else {
+                continue;
+            };
+            let x = data
+                .x
+                .get(name)
+                .ok_or_else(|| Error::MissingRegressor(name.clone()))?;
+            // A `dyn` optimizer, so that the nested model's type is the same
+            // whatever the model's.
+            let optimizer: &dyn Optimizer = &self.optimizer;
+            let mut model = Prophet::new((**predictor_opts).clone(), optimizer);
+            model.fit(TrainingData::new(data.ds.clone(), x.clone())?, opts.clone())?;
+            predictors.insert(name.clone(), model.map_optimizer(|_| ()));
+        }
+        Ok(predictors)
     }
 
     /// Like the Python library, don't fit a constant series with linear or
@@ -1041,8 +1092,8 @@ mod test_fit {
     use crate::{
         optimizer::{mock_optimizer::MockOptimizer, InitialParams},
         testdata::{daily_univariate_ts, train_test_splitn},
-        FeaturePrediction, GrowthType, NativeOptimizer, PredictionData, Prophet, ProphetOptions,
-        Regressor, SampleOpts, TrainingData, TrendIndicator,
+        Error, FeaturePrediction, GrowthType, NativeOptimizer, PredictionData, Prophet,
+        ProphetOptions, Regressor, SampleOpts, TimestampSeconds, TrainingData, TrendIndicator,
     };
     use itertools::izip;
     use std::collections::HashMap;
@@ -1251,6 +1302,84 @@ mod test_fit {
             &p.regressors["c"].point,
         );
     }
+
+    /// Data with a regressor `r` that's trending and noisy, so that its
+    /// forecast is uncertain, and that `y` depends on.
+    fn predictable_regressor() -> (TrainingData, Vec<TimestampSeconds>) {
+        let (train, test) = train_test_splitn(daily_univariate_ts(), 30);
+        let r = train
+            .ds
+            .iter()
+            .map(|t| {
+                let day = t / 86_400;
+                // Uniform noise in [-0.5, 0.5).
+                let noise = (day as u64).wrapping_mul(2_654_435_761) % 1000;
+                (day as f64 / 7.0).sin() + day as f64 / 500.0 + noise as f64 / 1000.0 - 0.5
+            })
+            .collect_vec();
+        let y = izip!(&train.y, &r).map(|(y, r)| y + 20.0 * r).collect();
+        let train = TrainingData::new(train.ds, y)
+            .unwrap()
+            .with_regressors(HashMap::from([("r".to_string(), r)]))
+            .unwrap();
+        (train, test.ds)
+    }
+
+    #[test]
+    fn regressor_predictor() {
+        let (train, future) = predictable_regressor();
+        let mut prophet = Prophet::new(Default::default(), NativeOptimizer::new());
+        prophet.add_regressor(
+            "r".to_string(),
+            Regressor::additive().with_predictor(Default::default()),
+        );
+        prophet.fit(train.clone(), Default::default()).unwrap();
+        let p = prophet
+            .predict(PredictionData::new(future.clone()))
+            .unwrap();
+
+        // After the history, the regressor's values are its forecast: the
+        // same model without the regressor's predictor, given the forecast,
+        // predicts the same.
+        let mut given = prophet.clone();
+        let predictors = std::mem::take(&mut given.regressor_predictors);
+        let forecast = predictors["r"]
+            .predict(PredictionData::new(future.clone()))
+            .unwrap()
+            .yhat
+            .point;
+        let expected = given
+            .predict(
+                PredictionData::new(future.clone())
+                    .with_regressors(HashMap::from([("r".to_string(), forecast)]))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_all_close(&p.yhat.point, &expected.yhat.point);
+        // The forecast's uncertainty widens the intervals.
+        let width = |p: &FeaturePrediction| {
+            izip!(p.upper.as_ref().unwrap(), p.lower.as_ref().unwrap())
+                .map(|(u, l)| u - l)
+                .sum::<f64>()
+        };
+        assert!(width(&p.yhat) > 2.0 * width(&expected.yhat));
+
+        // Whatever the order of the dates.
+        let reversed = future.iter().rev().copied().collect_vec();
+        let p_reversed = prophet.predict(PredictionData::new(reversed)).unwrap();
+        assert_all_close(&p_reversed.yhat.point, &p.yhat.point);
+        // Up to the end of the history, the values are the training data's.
+        let p_history = prophet
+            .predict(PredictionData::new(train.ds.clone()))
+            .unwrap();
+        let expected = prophet.predict(None).unwrap();
+        assert_all_close(&p_history.yhat.point, &expected.yhat.point);
+        // So a date in the history without training data has no value.
+        assert!(matches!(
+            prophet.predict(PredictionData::new(vec![train.ds[0] + 1])),
+            Err(Error::NaNValue { column }) if column == "r"
+        ));
+    }
 }
 
 #[cfg(all(test, feature = "serde"))]
@@ -1372,5 +1501,29 @@ mod test_serde {
             restored.make_future_dataframe(1.try_into().unwrap(), crate::IncludeHistory::No),
             Err(Error::MissingHistory)
         ));
+    }
+
+    #[test]
+    fn round_trip_with_regressor_predictor() {
+        let (train, test) = train_test_splitn(daily_univariate_ts(), 30);
+        let mut prophet = Prophet::new(Default::default(), NativeOptimizer::new());
+        prophet.add_regressor(
+            "c".to_string(),
+            Regressor::additive().with_predictor(Default::default()),
+        );
+        let x = regressors(&train.ds).remove("c").unwrap();
+        let train = train
+            .with_regressors(HashMap::from([("c".to_string(), x)]))
+            .unwrap();
+        prophet.fit(train, Default::default()).unwrap();
+        let future = || PredictionData::new(test.ds.clone());
+        let expected = prophet.predict(future()).unwrap();
+
+        let json = serde_json::to_string(&prophet).unwrap();
+        let restored: Prophet<NativeOptimizer> = serde_json::from_str(&json).unwrap();
+        assert_all_close(
+            &restored.predict(future()).unwrap().yhat.point,
+            &expected.yhat.point,
+        );
     }
 }

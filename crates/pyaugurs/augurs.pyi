@@ -234,10 +234,18 @@ class Prophet:
         prior_scale: float | None = None,
         standardize: Literal["auto"] | bool | None = None,
         mode: Literal["additive", "multiplicative"] | None = None,
+        regressor_predictor: bool | dict[str, Any] | None = None,
     ) -> Prophet:
         """
         Add an extra regressor, whose values the training and prediction data
         must have in a column of the same name.
+
+        With `regressor_predictor`, `True` or a dict of `Prophet` options, as
+        in Prophet 1.6, the regressor is forecast by its own model, fitted
+        with this one. Prediction data can then leave its column out: after
+        the history its values are the forecast's, replacing any given, and
+        the forecast's uncertainty widens the intervals; before, they are
+        the training data's.
         """
 
     def fit(

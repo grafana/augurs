@@ -5,7 +5,9 @@ use numpy::{
     AllowTypeChange, PyArrayLike1, PyArrayLike2, ToPyArray,
 };
 use pyo3::{
-    exceptions::{PyImportError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError},
+    exceptions::{
+        PyImportError, PyKeyError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+    },
     prelude::*,
     sync::PyOnceLock,
     types::{PyBool, PyDict, PyFloat, PyInt, PyString, PyTuple, PyType},
@@ -900,14 +902,23 @@ impl Prophet {
     /// :param standardize: `'auto'` (the default) standardizes the regressor
     ///                     unless it is binary; `True` or `False` decides.
     /// :param mode: `'additive'` or `'multiplicative'`; defaults to `seasonality_mode`.
+    /// :param regressor_predictor: as in Prophet 1.6, `True`, or a dict of
+    ///                             `Prophet` options, to forecast the regressor
+    ///                             with its own model, fitted with this one.
+    ///                             Prediction data can then leave the column
+    ///                             out: after the history its values are the
+    ///                             forecast's, replacing any given, and the
+    ///                             forecast's uncertainty widens the intervals;
+    ///                             before, they are the training data's.
     /// :return: the model.
-    #[pyo3(signature = (name, prior_scale=None, standardize=None, mode=None))]
+    #[pyo3(signature = (name, prior_scale=None, standardize=None, mode=None, regressor_predictor=None))]
     fn add_regressor<'py>(
         mut slf: PyRefMut<'py, Self>,
         name: String,
         prior_scale: Option<f64>,
         standardize: Option<&Bound<'py, PyAny>>,
         mode: Option<&Bound<'py, PyAny>>,
+        regressor_predictor: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         slf.validate_name(&name, Component::Regressor)?;
         let mode = match mode {
@@ -935,6 +946,20 @@ impl Prophet {
         .with_standardize(standardize);
         if let Some(prior_scale) = prior_scale {
             regressor = regressor.with_prior_scale(positive(prior_scale)?);
+        }
+        // As in Prophet, any true value but a dict means the default options.
+        let spec = match regressor_predictor {
+            Some(p) if p.is_truthy()? => Some(p),
+            _ => None,
+        };
+        if let Some(spec) = spec {
+            let predictor = Self::new(spec.cast::<PyDict>().ok())?;
+            if predictor.mcmc_samples > 0 {
+                return Err(PyNotImplementedError::new_err(
+                    "a regressor_predictor can't use mcmc_samples yet",
+                ));
+            }
+            regressor = regressor.with_predictor(predictor.inner.opts().clone());
         }
         slf.inner.add_regressor(name, regressor);
         Ok(slf)
@@ -1016,8 +1041,9 @@ impl Prophet {
     /// Predict using the fitted model.
     ///
     /// :param df: the dates to predict for, in a `ds` column, with `cap`,
-    ///            `floor`, regressor and condition columns as in training.
-    ///            Defaults to the training data.
+    ///            `floor`, regressor and condition columns as in training,
+    ///            though those of regressors with a `regressor_predictor`
+    ///            can be left out. Defaults to the training data.
     /// :return: Prophet's forecast columns, in its order: `ds` as
     ///          `datetime64[s]`; `yhat` and `trend`, with `yhat_lower`,
     ///          `yhat_upper`, `trend_lower` and `trend_upper` unless
@@ -1204,13 +1230,13 @@ impl Prophet {
         let mut value =
             serde_json::to_value(&self.inner).map_err(|e| PyValueError::new_err(e.to_string()))?;
         if !include_history {
-            if let Some(fields) = value.as_object_mut() {
-                fields.remove("history");
-                fields.remove("history_dates");
-            }
-            // The fitted trend at each training point; predicting doesn't use it.
-            if let Some(trend) = value.pointer_mut("/optimized/trend") {
-                *trend = serde_json::Value::Array(vec![]);
+            strip_history(&mut value);
+            // And the regressors' models'.
+            if let Some(models) = value
+                .get_mut("regressor_predictors")
+                .and_then(|m| m.as_object_mut())
+            {
+                models.values_mut().for_each(strip_history);
             }
         }
         // The constructor's holiday rows are kept for `add_country_holidays`.
@@ -1342,10 +1368,16 @@ impl Prophet {
 
     /// The regressor and condition columns the model needs from `df`.
     fn extra_columns(&self, df: &Bound<'_, PyAny>) -> PyResult<ExtraColumns> {
+        // A missing column is for the model to report: one forecast by its
+        // own model can be left out.
         let regressors = self
             .inner
             .regressor_names()
-            .map(|name| Ok((name.to_string(), column(df, name)?)))
+            .filter_map(|name| {
+                optional_column(df, name)
+                    .map(|col| col.map(|col| (name.to_string(), col)))
+                    .transpose()
+            })
             .collect::<PyResult<_>>()?;
         let conditions = self
             .inner
@@ -1356,6 +1388,18 @@ impl Prophet {
             })
             .collect::<PyResult<_>>()?;
         Ok((regressors, conditions))
+    }
+}
+
+/// Remove the training data from a serialized model.
+fn strip_history(model: &mut serde_json::Value) {
+    if let Some(fields) = model.as_object_mut() {
+        fields.remove("history");
+        fields.remove("history_dates");
+    }
+    // The fitted trend at each training point; predicting doesn't use it.
+    if let Some(trend) = model.pointer_mut("/optimized/trend") {
+        *trend = serde_json::Value::Array(vec![]);
     }
 }
 
@@ -1684,6 +1728,9 @@ fn invalid(key: &str, got: &str, expected: &str) -> PyErr {
 
 fn prophet_error(e: Error) -> PyErr {
     match e {
+        Error::MissingRegressor(name) => {
+            PyValueError::new_err(format!("Regressor '{name}' missing from dataframe"))
+        }
         Error::OptimizationFailed(_) | Error::ModelNotFit | Error::MissingHistory => {
             PyRuntimeError::new_err(e.to_string())
         }
