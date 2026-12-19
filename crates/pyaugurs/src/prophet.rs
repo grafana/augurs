@@ -267,6 +267,10 @@ fn optimize_opts(func: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Opt
     let mut opts = OptimizeOpts::default();
     for (key, value) in kwargs.into_iter().flatten() {
         let key: String = key.extract()?;
+        // As for `sample_opts`, `None` means the default.
+        if value.is_none() {
+            continue;
+        }
         match key.as_str() {
             "algorithm" => {
                 let algorithm: String = value.extract()?;

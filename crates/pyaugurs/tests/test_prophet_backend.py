@@ -122,6 +122,9 @@ def test_prophet_fits_with_the_same_defaults():
     default = Prophet(uncertainty_samples=0).fit(df).predict(df)
     lbfgs = Prophet(uncertainty_samples=0).fit(df, algorithm="LBFGS").predict(df)
     np.testing.assert_array_equal(default["yhat"], lbfgs["yhat"])
+    # None, as the stub allows, means the default too.
+    unset = Prophet(uncertainty_samples=0).fit(df, algorithm=None, iter=None).predict(df)
+    np.testing.assert_array_equal(default["yhat"], unset["yhat"])
 
 
 def test_prophet_newton_fallback(caplog):
