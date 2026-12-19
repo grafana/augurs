@@ -15,9 +15,9 @@ use std::{collections::HashMap, ffi::CStr, num::NonZeroU32};
 
 use augurs_prophet::{
     optimizer::{Data, InitialParams, OptimizeOpts, OptimizedParams, SampleOpts, Samples},
-    Algorithm, Error, FeatureMode, FeaturePrediction, GrowthType, Holiday, HolidayOccurrence,
-    NativeOptimizer, OptProphetOptions, Optimizer, PositiveFloat, PredictionData, Regressor,
-    Scaling, Seasonality, SeasonalityOption, Standardize, TrainingData, TrendIndicator,
+    Algorithm, Error, FeatureMode, GrowthType, Holiday, HolidayOccurrence, NativeOptimizer,
+    OptProphetOptions, Optimizer, PositiveFloat, PredictionData, Regressor, Scaling, Seasonality,
+    SeasonalityOption, Standardize, TrainingData, TrendIndicator,
 };
 
 /// Find the maximum likelihood estimate of the Prophet model's parameters.
@@ -623,6 +623,9 @@ pub struct Prophet {
     holiday_rows: Vec<HolidayRow>,
     /// Prophet's `mcmc_samples`: if positive, `fit` samples with MCMC.
     mcmc_samples: u32,
+    /// Whether `fit` was given a pandas DataFrame, so that `predict` without
+    /// data returns one too.
+    dataframe: bool,
 }
 
 /// What a component's name is for, when checking it with `validate_name`.
@@ -726,6 +729,7 @@ impl Prophet {
         Ok(Self {
             inner: augurs_prophet::Prophet::new(opts, NativeOptimizer::new()),
             fit_called: false,
+            dataframe: false,
             country_holidays: None,
             holiday_rows,
             mcmc_samples,
@@ -912,6 +916,7 @@ impl Prophet {
             .and_then(|d| d.with_seasonality_conditions(conditions))
             .map_err(prophet_error)?;
         slf.fit_called = true;
+        slf.dataframe = is_dataframe(df)?;
         let py = slf.py();
         let inner = &mut slf.inner;
         py.detach(|| match sample {
@@ -930,21 +935,29 @@ impl Prophet {
     /// :param df: the dates to predict for, in a `ds` column, with `cap`,
     ///            `floor`, regressor and condition columns as in training.
     ///            Defaults to the training data.
-    /// :return: a dict of numpy arrays: `ds` as `datetime64[s]`; `yhat` and
-    ///          `trend`, with `yhat_lower`, `yhat_upper`, `trend_lower` and
-    ///          `trend_upper` unless `uncertainty_samples` is 0; and, as in
-    ///          Prophet, `additive_terms`, `multiplicative_terms`, each
-    ///          seasonality, holiday and regressor, and `holidays` for all the
-    ///          holidays, each with `_lower` and `_upper` bounds unless
-    ///          `uncertainty_samples` is 0.
+    /// :return: Prophet's forecast columns, in its order: `ds` as
+    ///          `datetime64[s]`; `yhat` and `trend`, with `yhat_lower`,
+    ///          `yhat_upper`, `trend_lower` and `trend_upper` unless
+    ///          `uncertainty_samples` is 0; `cap` and `floor` if given; and
+    ///          `additive_terms`, `multiplicative_terms`, each seasonality,
+    ///          holiday and regressor, `holidays` for all the holidays and
+    ///          `extra_regressors_additive` and `extra_regressors_multiplicative`
+    ///          for the regressors of each mode, with `_lower` and `_upper`
+    ///          bounds unless `uncertainty_samples` is 0. A pandas DataFrame
+    ///          if `df` is one, or without `df` if `fit` was given one, and
+    ///          otherwise a dict of numpy arrays.
     /// :raises RuntimeError: if the model hasn't been fitted, or `df` is
     ///                       left out and the model was loaded without its history.
     #[pyo3(signature = (df=None))]
     fn predict<'py>(
         slf: PyRef<'py, Self>,
         df: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyDict>> {
+    ) -> PyResult<Bound<'py, PyAny>> {
         let py = slf.py();
+        let dataframe = match df {
+            Some(df) => is_dataframe(df)?,
+            None => slf.dataframe,
+        };
         let data = df.map(|df| slf.prediction_data(df)).transpose()?;
         let holidays = match &data {
             Some(data) => slf.holidays_for(&data.ds)?,
@@ -965,42 +978,74 @@ impl Prophet {
         }
         .map_err(prophet_error)?;
 
+        // The columns of Prophet's forecast, in its order: `ds`, `trend`,
+        // `cap` and `floor`, the bounds of `yhat` and `trend`, the
+        // components by name, each with its bounds, and `yhat`.
         let out = PyDict::new(py);
         let ds = predictions.ds.to_pyarray(py);
         out.set_item("ds", ds.call_method1("astype", ("datetime64[s]",))?)?;
+        out.set_item("trend", predictions.trend.point.to_pyarray(py))?;
+        if let Some(cap) = &predictions.cap {
+            out.set_item("cap", cap.to_pyarray(py))?;
+        }
+        if let Some(floor) = &predictions.floor {
+            out.set_item("floor", floor.to_pyarray(py))?;
+        }
+        for (name, p) in [("yhat", &predictions.yhat), ("trend", &predictions.trend)] {
+            if let (Some(lower), Some(upper)) = (&p.lower, &p.upper) {
+                out.set_item(format!("{name}_lower"), lower.to_pyarray(py))?;
+                out.set_item(format!("{name}_upper"), upper.to_pyarray(py))?;
+            }
+        }
+        let totals = [
+            ("additive_terms", Some(predictions.additive)),
+            ("multiplicative_terms", Some(predictions.multiplicative)),
+            ("holidays", predictions.holidays_total),
+            (
+                "extra_regressors_additive",
+                predictions.extra_regressors_additive,
+            ),
+            (
+                "extra_regressors_multiplicative",
+                predictions.extra_regressors_multiplicative,
+            ),
+        ];
+        let mut components = totals
+            .into_iter()
+            .filter_map(|(name, p)| Some((name.to_string(), p?)))
+            .chain(predictions.seasonalities)
+            .chain(predictions.holidays)
+            .chain(predictions.regressors)
+            .collect::<Vec<_>>();
+        // Prophet sorts them by name, but lists `additive_terms` or
+        // `multiplicative_terms` last when no component has that mode.
+        components.sort_by_key(|(name, _)| {
+            let empty = match name.as_str() {
+                "additive_terms" => !slf.inner.has_components(FeatureMode::Additive),
+                "multiplicative_terms" => !slf.inner.has_components(FeatureMode::Multiplicative),
+                _ => false,
+            };
+            (empty, name.clone())
+        });
         // Like Prophet, give the components bounds when there are
         // uncertainty samples; they're the point estimates, as the
         // components' coefficients are point estimates.
         let bounds = slf.inner.opts().uncertainty_samples > 0;
-        let set = |name: &str, p: FeaturePrediction, component: bool| -> PyResult<()> {
+        for (name, p) in components {
+            out.set_item(&name, p.point.to_pyarray(py))?;
             let (lower, upper) = match (p.lower, p.upper) {
-                (Some(lower), Some(upper)) => (Some(lower), Some(upper)),
-                _ if component && bounds => (Some(p.point.clone()), Some(p.point.clone())),
-                _ => (None, None),
+                (Some(lower), Some(upper)) => (lower, upper),
+                _ if bounds => (p.point.clone(), p.point),
+                _ => continue,
             };
-            out.set_item(name, p.point.to_pyarray(py))?;
-            if let (Some(lower), Some(upper)) = (lower, upper) {
-                out.set_item(format!("{name}_lower"), lower.to_pyarray(py))?;
-                out.set_item(format!("{name}_upper"), upper.to_pyarray(py))?;
-            }
-            Ok(())
-        };
-        set("yhat", predictions.yhat, false)?;
-        set("trend", predictions.trend, false)?;
-        set("additive_terms", predictions.additive, true)?;
-        set("multiplicative_terms", predictions.multiplicative, true)?;
-        if let Some(total) = predictions.holidays_total {
-            set("holidays", total, true)?;
+            out.set_item(format!("{name}_lower"), lower.to_pyarray(py))?;
+            out.set_item(format!("{name}_upper"), upper.to_pyarray(py))?;
         }
-        for (name, p) in predictions
-            .seasonalities
-            .into_iter()
-            .chain(predictions.holidays)
-            .chain(predictions.regressors)
-        {
-            set(&name, p, true)?;
+        out.set_item("yhat", predictions.yhat.point.to_pyarray(py))?;
+        if dataframe {
+            return py.import("pandas")?.getattr("DataFrame")?.call1((out,));
         }
-        Ok(out)
+        Ok(out.into_any())
     }
 
     /// Serialize the model, fitted or not, to a JSON string.
@@ -1037,6 +1082,9 @@ impl Prophet {
             if self.mcmc_samples > 0 {
                 fields.insert("mcmc_samples".to_string(), self.mcmc_samples.into());
             }
+            if self.dataframe {
+                fields.insert("dataframe".to_string(), true.into());
+            }
         }
         Ok(value.to_string())
     }
@@ -1066,9 +1114,15 @@ impl Prophet {
             .transpose()
             .map_err(invalid)?
             .unwrap_or_default();
+        let dataframe = take("dataframe")
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(invalid)?
+            .unwrap_or_default();
         Ok(Self {
             inner: serde_json::from_value(value).map_err(invalid)?,
             fit_called: false,
+            dataframe,
             country_holidays,
             holiday_rows,
             mcmc_samples,
@@ -1147,6 +1201,20 @@ impl Prophet {
             .collect::<PyResult<_>>()?;
         Ok((regressors, conditions))
     }
+}
+
+/// Whether `df` is a pandas DataFrame, without importing pandas if the
+/// program hasn't.
+fn is_dataframe(df: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let pandas = df
+        .py()
+        .import("sys")?
+        .getattr("modules")?
+        .call_method1("get", ("pandas",))?;
+    if pandas.is_none() {
+        return Ok(false);
+    }
+    df.is_instance(&pandas.getattr("DataFrame")?)
 }
 
 /// Read Prophet's `(start, end)` form of `changepoint_range`, as seconds

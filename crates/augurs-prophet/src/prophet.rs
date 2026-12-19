@@ -15,8 +15,9 @@ use prep::{ComponentColumns, Modes, ProcessedData, Scales};
 use crate::{
     forecaster::ProphetForecaster,
     optimizer::{InitialParams, OptimizeOpts, OptimizedParams, Optimizer, SampleOpts, Samples},
-    Error, EstimationMode, FeaturePrediction, GrowthType, IncludeHistory, IntervalWidth,
-    PredictionData, Predictions, Regressor, Seasonality, TimestampSeconds, TrainingData,
+    Error, EstimationMode, FeatureMode, FeaturePrediction, GrowthType, IncludeHistory,
+    IntervalWidth, PredictionData, Predictions, Regressor, Seasonality, TimestampSeconds,
+    TrainingData,
 };
 
 /// The Prophet time series forecasting model.
@@ -170,6 +171,21 @@ impl<O> Prophet<O> {
         self.optimized.is_some()
     }
 
+    /// Whether the fitted model has components of the given mode, whose sum
+    /// is [`Predictions::additive`] or [`Predictions::multiplicative`].
+    ///
+    /// Without any, that sum is zero; Prophet then lists its column after
+    /// the others in a forecast.
+    pub fn has_components(&self, mode: FeatureMode) -> bool {
+        self.train_component_columns.as_ref().is_some_and(|cols| {
+            match mode {
+                FeatureMode::Additive => &cols.additive,
+                FeatureMode::Multiplicative => &cols.multiplicative,
+            }
+            .contains(&1)
+        })
+    }
+
     /// The MCMC draws, if the model was fit with [`Prophet::fit_mcmc`].
     pub fn samples(&self) -> Option<&Samples> {
         self.samples.as_ref()
@@ -264,6 +280,8 @@ impl<O> Prophet<O> {
             multiplicative: seasonal_components.multiplicative,
             holidays: seasonal_components.holidays,
             holidays_total: seasonal_components.holidays_total,
+            extra_regressors_additive: seasonal_components.extra_regressors_additive,
+            extra_regressors_multiplicative: seasonal_components.extra_regressors_multiplicative,
             seasonalities: seasonal_components.seasonalities,
             regressors: seasonal_components.regressors,
         })
@@ -1014,9 +1032,10 @@ mod test_fit {
         optimizer::{mock_optimizer::MockOptimizer, InitialParams},
         testdata::{daily_univariate_ts, train_test_splitn},
         FeaturePrediction, GrowthType, NativeOptimizer, PredictionData, Prophet, ProphetOptions,
-        SampleOpts, TrainingData, TrendIndicator,
+        Regressor, SampleOpts, TrainingData, TrendIndicator,
     };
     use itertools::izip;
+    use std::collections::HashMap;
 
     /// This test is extracted from the `fit_predict` test of the Python Prophet
     /// library. Since we don't want to depend on an optimizer, this just ensures
@@ -1174,6 +1193,40 @@ mod test_fit {
         let mut prophet = Prophet::new(Default::default(), opt);
         // Should not panic.
         prophet.fit(train.clone(), Default::default()).unwrap();
+    }
+
+    #[test]
+    fn regressor_totals() {
+        let (train, _) = train_test_splitn(daily_univariate_ts(), 30);
+        let wave = |period: f64| -> Vec<f64> {
+            train
+                .ds
+                .iter()
+                .map(|t| (*t as f64 / 86_400.0 / period).sin())
+                .collect()
+        };
+        let regressors = HashMap::from([
+            ("a".to_string(), wave(3.0)),
+            ("b".to_string(), wave(11.0)),
+            ("c".to_string(), wave(5.0)),
+        ]);
+        let data = train.clone().with_regressors(regressors).unwrap();
+        let mut prophet = Prophet::new(Default::default(), NativeOptimizer::new());
+        prophet
+            .add_regressor("a".to_string(), Regressor::additive())
+            .add_regressor("b".to_string(), Regressor::additive())
+            .add_regressor("c".to_string(), Regressor::multiplicative());
+        prophet.fit(data, Default::default()).unwrap();
+        let p = prophet.predict(None).unwrap();
+        // As in Prophet, each total is the sum of its mode's regressors.
+        let sum = izip!(&p.regressors["a"].point, &p.regressors["b"].point)
+            .map(|(a, b)| a + b)
+            .collect_vec();
+        assert_all_close(&p.extra_regressors_additive.unwrap().point, &sum);
+        assert_all_close(
+            &p.extra_regressors_multiplicative.unwrap().point,
+            &p.regressors["c"].point,
+        );
     }
 }
 
