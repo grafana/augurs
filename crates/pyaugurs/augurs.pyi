@@ -1,5 +1,5 @@
 import abc
-from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Sequence, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -242,7 +242,7 @@ class Prophet:
 
     def fit(
         self,
-        df: Mapping[str, npt.ArrayLike],
+        df: pd.DataFrame | Mapping[str, npt.ArrayLike],
         *,
         algorithm: str = "LBFGS",
         iter: int = 2000,
@@ -274,8 +274,14 @@ class Prophet:
         Raises `RuntimeError` if the optimization or sampling fails.
         """
 
+    @overload
+    def predict(self, df: pd.DataFrame) -> pd.DataFrame: ...
+    @overload
+    def predict(self, df: Mapping[str, npt.ArrayLike]) -> dict[str, npt.NDArray[Any]]: ...
+    @overload
+    def predict(self, df: None = None) -> dict[str, npt.NDArray[Any]] | pd.DataFrame: ...
     def predict(
-        self, df: Mapping[str, npt.ArrayLike] | None = None
+        self, df: pd.DataFrame | Mapping[str, npt.ArrayLike] | None = None
     ) -> dict[str, npt.NDArray[Any]] | pd.DataFrame:
         """
         Predict for the dates in `df`, or the training data if it's left out.

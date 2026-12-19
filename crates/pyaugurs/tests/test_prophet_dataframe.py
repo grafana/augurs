@@ -6,7 +6,6 @@ import sys
 import numpy as np
 import pytest
 
-prophet = pytest.importorskip("prophet")
 pd = pytest.importorskip("pandas")
 
 from augurs import Prophet  # noqa: E402
@@ -32,6 +31,7 @@ def regressor_df(n=400):
     [{}, {"uncertainty_samples": 0}, {"growth": "logistic"}],
 )
 def test_forecast_matches_prophets(opts):
+    prophet = pytest.importorskip("prophet")
     df = regressor_df()
     future = df.drop(columns="y")
     models = []
@@ -72,5 +72,17 @@ from augurs import Prophet
 ds = np.datetime64("2024-01-01", "s") + np.arange(100) * np.timedelta64(1, "D")
 Prophet().fit({"ds": ds, "y": np.arange(100.0)}).predict()
 assert "pandas" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_loaded_model_without_pandas():
+    # A model fitted to a DataFrame forecasts in arrays where pandas is missing.
+    model = Prophet().fit(regressor_df()[["ds", "y"]])
+    code = f"""
+import sys
+sys.modules["pandas"] = None  # Makes `import pandas` fail.
+from augurs import Prophet
+assert isinstance(Prophet.from_json({model.to_json()!r}).predict(), dict)
 """
     subprocess.run([sys.executable, "-c", code], check=True)

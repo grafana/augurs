@@ -916,7 +916,6 @@ impl Prophet {
             .and_then(|d| d.with_seasonality_conditions(conditions))
             .map_err(prophet_error)?;
         slf.fit_called = true;
-        slf.dataframe = is_dataframe(df)?;
         let py = slf.py();
         let inner = &mut slf.inner;
         py.detach(|| match sample {
@@ -924,6 +923,7 @@ impl Prophet {
             None => inner.fit(data, optimize),
         })
         .map_err(prophet_error)?;
+        slf.dataframe = is_dataframe(df)?;
         if let Some(samples) = slf.inner.samples() {
             warn_of_problems(py, samples)?;
         }
@@ -1042,8 +1042,12 @@ impl Prophet {
             out.set_item(format!("{name}_upper"), upper.to_pyarray(py))?;
         }
         out.set_item("yhat", predictions.yhat.point.to_pyarray(py))?;
+        // A model fitted to a DataFrame may be loaded where pandas isn't
+        // installed: it then forecasts in arrays.
         if dataframe {
-            return py.import("pandas")?.getattr("DataFrame")?.call1((out,));
+            if let Ok(pandas) = py.import("pandas") {
+                return pandas.getattr("DataFrame")?.call1((out,));
+            }
         }
         Ok(out.into_any())
     }
