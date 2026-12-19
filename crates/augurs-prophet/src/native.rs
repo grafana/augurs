@@ -539,6 +539,11 @@ impl<'a> Collapsed<'a> {
                 wxxw[(j, i)] = v;
             }
         }
+        // The eigendecomposition doesn't end on a matrix that isn't finite,
+        // so leave that to the joint density, which reports it.
+        if !wxxw.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let eigen = nalgebra::SymmetricEigen::new(wxxw);
         let n = inputs.y.len();
         Some(Self {
@@ -582,10 +587,16 @@ impl<'a> Collapsed<'a> {
             Some(f)
         };
         let z0 = fitted.iter().map(|&i| start[i]).collect();
-        if let Ok(z) = minimize(&mut func, z0, &Settings::new(&OptimizeOpts::default())) {
-            for (&i, v) in fitted.iter().zip(z) {
-                start[i] = v;
+        match minimize(&mut func, z0, &Settings::new(&OptimizeOpts::default())) {
+            Ok(z) => {
+                for (&i, v) in fitted.iter().zip(z) {
+                    start[i] = v;
+                }
             }
+            Err(e) => tracing::warn!(
+                "starting the first chain at the initial values, which may be in a poor mode: \
+                 no fit of the trend found: {e}"
+            ),
         }
         start
     }
@@ -2416,6 +2427,10 @@ mod test {
             let data = data(trend, multiplicative);
             assert!(Collapsed::new(&data, &Model::new(&data, true).unwrap()).is_none());
         }
+        // Nor one whose features aren't finite.
+        let mut infinite = data(TrendIndicator::Logistic, false);
+        infinite.X[0] = f64::INFINITY;
+        assert!(Collapsed::new(&infinite, &Model::new(&infinite, true).unwrap()).is_none());
 
         let data = data(TrendIndicator::Logistic, false);
         let mut model = Model::new(&data, true).unwrap();
