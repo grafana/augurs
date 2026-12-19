@@ -141,12 +141,17 @@ impl Optimizer for NativeOptimizer {
     /// mode doesn't describe the posterior well, so `beta` is integrated out
     /// instead: the sampler draws the other parameters from their marginal
     /// posterior, then each draw's `beta` from its normal posterior given
-    /// them. A chain can settle in a much poorer mode of the marginal
-    /// posterior early in warmup, so after the first 75 warmup iterations, or
-    /// half the warmup if that's fewer, any chain whose log density is far
-    /// below the best chain's is moved to the best chain's position, and a
-    /// warning is logged if any chain's draws still end up far below the
-    /// best's.
+    /// them. The marginal posterior often has modes much poorer than the
+    /// best, such as ones in which the changepoints' rate adjustments rather
+    /// than `k` and `m` carry the trend, and a chain that falls into one
+    /// rarely leaves it. So the chains don't all start from `init`: the
+    /// first starts where `k`, `m` and `sigma_obs` fit best with the rate
+    /// adjustments held at `init`'s, found with L-BFGS, and the others from
+    /// `k` and `m` drawn uniformly from (-2, 2), the range of Stan's random
+    /// initial values. After the first 75 warmup iterations, or half the
+    /// warmup if that's fewer, any chain whose log density is far below the
+    /// best chain's is moved to the best chain's position, and a warning is
+    /// logged if any chain's draws still end up far below the best's.
     fn sample(
         &self,
         init: &InitialParams,
@@ -183,16 +188,14 @@ impl Optimizer for NativeOptimizer {
         let collapsed = Collapsed::new(data, &model);
         let whitening = Whitening::new(&model, &x0);
         let start = match (&collapsed, &whitening) {
-            (Some(_), _) => {
-                let trend = DELTA + model.inputs.n_changepoints;
-                [&x0[..trend], &x0[x0.len() - 1..]].concat()
-            }
+            (Some(c), _) => c.start(&x0),
             (None, Some(w)) => w.phi(&x0),
             (None, None) => x0.clone(),
         };
         // Chains on the collapsed density can settle in a much poorer mode
-        // than the others, so they all run to the end of the first stage of
-        // warmup, then any far behind the best are moved to it.
+        // than the best, so they start from different points, all run to the
+        // end of the first stage of warmup, then any far behind the best are
+        // moved to it.
         let rescue_at = if collapsed.is_some() {
             RESCUE_AT.min(settings.warmup / 2)
         } else {
@@ -213,7 +216,13 @@ impl Optimizer for NativeOptimizer {
                 }
                 (None, None) => model.eval(x, g),
             };
-            let rng = StdRng::seed_from_u64(seeds[chain as usize]);
+            let mut rng = StdRng::seed_from_u64(seeds[chain as usize]);
+            let mut start = start.clone();
+            if collapsed_ref.is_some() && chain > 0 {
+                for i in [K, M] {
+                    start[i] = rng.random_range(-2.0..2.0);
+                }
+            }
             // `Error` isn't `Send`, so errors cross the thread boundary as strings.
             let mut warmup =
                 nuts::start(potential, rng, &start, &settings).map_err(|e| e.to_string())?;
@@ -544,6 +553,41 @@ impl<'a> Collapsed<'a> {
             resid: vec![0.0; n],
             dtrend: vec![0.0; n],
         })
+    }
+
+    /// Where to start sampling, given a point `x0` of the full parameters:
+    /// `x0` without `beta`, with `k`, `m` and `log(sigma_obs)` moved to the
+    /// mode of the density with the rate adjustments held at `x0`'s, if
+    /// L-BFGS finds it.
+    ///
+    /// Prophet's initial `k` and `m` come from the first and last
+    /// observations, which seasonality can put far from the trend, and the
+    /// rate adjustments can mimic the trend, in modes much poorer than the
+    /// one in which `k` and `m` carry it. Holding them still keeps L-BFGS
+    /// out of those.
+    fn start(&self, x0: &[f64]) -> Vec<f64> {
+        let log_sigma = DELTA + self.inputs.n_changepoints;
+        let mut start = [&x0[..log_sigma], &x0[x0.len() - 1..]].concat();
+        let fitted = [K, M, log_sigma];
+        let (mut density, mut x) = (self.clone(), start.clone());
+        let mut grad = vec![0.0; x.len()];
+        let mut func = |z: &[f64], g: &mut [f64]| {
+            for (&i, &v) in fitted.iter().zip(z) {
+                x[i] = v;
+            }
+            let f = density.eval(&x, &mut grad)?;
+            for (g, &i) in g.iter_mut().zip(&fitted) {
+                *g = grad[i];
+            }
+            Some(f)
+        };
+        let z0 = fitted.iter().map(|&i| start[i]).collect();
+        if let Ok(z) = minimize(&mut func, z0, &Settings::new(&OptimizeOpts::default())) {
+            for (&i, v) in fitted.iter().zip(z) {
+                start[i] = v;
+            }
+        }
+        start
     }
 
     /// The parameters at `x = [k, m, delta, log(sigma_obs)]`.
@@ -2456,6 +2500,77 @@ mod test {
                     cov[(i, j)]
                 );
             }
+        }
+    }
+
+    /// Prophet's initial `k` and `m` come from the first and last
+    /// observations, which here the daily seasonality puts below 1% of the
+    /// cap, so they're 0.05 and 94, far from the trend's 6 and 0.5: chains
+    /// starting there don't reach it during warmup. Fitting `k` and `m` with
+    /// the rate adjustments held at zero finds it, and so do all the chains.
+    #[test]
+    fn sample_finds_logistic_trend_far_from_init() {
+        let (n, n_changepoints) = (240, 25);
+        let t: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+        let x: Vec<f64> = (0..n)
+            .flat_map(|i| {
+                let a = 2.0 * std::f64::consts::PI * i as f64 / 24.0;
+                [a.sin(), a.cos(), (2.0 * a).sin(), (2.0 * a).cos()]
+            })
+            .collect();
+        let y = t
+            .iter()
+            .zip(noise(n, 3))
+            .enumerate()
+            .map(|(i, (t, e))| inv_logit(6.0 * (t - 0.5)) - 2.0 * x[4 * i + 1] + 0.05 * e)
+            .collect();
+        let data = Data {
+            T: n as i32,
+            y,
+            t,
+            cap: vec![1.0; n],
+            S: n_changepoints as i32,
+            t_change: (1..=n_changepoints)
+                .map(|j| 0.8 * j as f64 / (n_changepoints + 1) as f64)
+                .collect(),
+            trend_indicator: TrendIndicator::Logistic,
+            K: 4,
+            s_a: vec![1; 4],
+            s_m: vec![0; 4],
+            X: x,
+            sigmas: vec![pf(10.0); 4],
+            tau: pf(0.05),
+        };
+        // Prophet's `logistic_growth_init` with both observations at 1% of
+        // the cap: it raises the first ratio by 5% to separate them.
+        let (l0, l1) = (104.0_f64.ln(), 99.0_f64.ln());
+        let init = InitialParams {
+            k: l0 - l1,
+            m: l0 / (l0 - l1),
+            delta: vec![0.0; n_changepoints],
+            beta: vec![0.0; 4],
+            sigma_obs: pf(1.0),
+        };
+        let model = Model::new(&data, true).unwrap();
+        let x0 = initial_point(&init, &model.inputs).unwrap();
+        let start = Collapsed::new(&data, &model).unwrap().start(&x0);
+        assert!(
+            (start[K] - 6.0).abs() < 0.2 && (start[M] - 0.5).abs() < 0.05,
+            "started at k = {}, m = {}",
+            start[K],
+            start[M]
+        );
+
+        let opts = SampleOpts {
+            warmup: Some(150),
+            samples: Some(100),
+            seed: Some(1),
+            ..Default::default()
+        };
+        let draws = NativeOptimizer::new().sample(&init, &data, &opts).unwrap();
+        for (chain, k) in draws.k.chunks(100).enumerate() {
+            let mean = k.iter().sum::<f64>() / 100.0;
+            assert!((mean - 6.0).abs() < 0.5, "chain {chain}'s mean k is {mean}");
         }
     }
 
