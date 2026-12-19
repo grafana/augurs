@@ -19,6 +19,7 @@ use std::collections::VecDeque;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::{
+    features::DistinctRows,
     nuts,
     optimizer::{
         Algorithm, Data, Error, InitialParams, OptimizeOpts, OptimizedParams, Optimizer,
@@ -518,16 +519,27 @@ struct PerSegment {
 }
 
 /// Data and scratch space for evaluating the likelihood directly.
+///
+/// If few of the rows of the features are distinct, as with sub-daily data
+/// and daily and weekly seasonality, `X * beta` and its derivatives are only
+/// computed at the distinct rows.
 #[derive(Debug, Clone)]
 struct Direct {
-    /// The additive regressors `X[:, k] * s_a[k]` that aren't all zero, as `(k, column)`.
+    /// The additive regressors `X[:, k] * s_a[k]` that aren't all zero, as
+    /// `(k, column)`, at each distinct row.
     additive: Vec<(usize, Vec<f64>)>,
-    /// The multiplicative regressors `X[:, k] * s_m[k]` that aren't all zero, as `(k, column)`.
+    /// The multiplicative regressors `X[:, k] * s_m[k]` that aren't all zero,
+    /// as `(k, column)`, at each distinct row.
     multiplicative: Vec<(usize, Vec<f64>)>,
+    /// The distinct row of each point, unless every row is its own.
+    of_row: Option<Vec<u32>>,
     /// Scratch space: `X_sa * beta`, then d(rss / (2 sigma^2))/d(X_sa * beta).
     xa: Vec<f64>,
     /// Scratch space: `X_sm * beta`, then d(rss / (2 sigma^2))/d(X_sm * beta).
     xm: Vec<f64>,
+    /// Scratch space for `xa` and `xm` at each distinct row, if `of_row` is set.
+    xa_rows: Vec<f64>,
+    xm_rows: Vec<f64>,
 }
 
 /// A view of the parameter vector.
@@ -620,15 +632,29 @@ impl<'a> Model<'a> {
         );
         let likelihood = if linear && multiplicative.is_empty() {
             Likelihood::projected(&inputs, &additive)
-        } else if linear && PerSegment::is_cheaper(&inputs, additive.len(), multiplicative.len()) {
-            Likelihood::PerSegment(PerSegment::new(&inputs, &additive, &multiplicative))
         } else {
-            Likelihood::Direct(Direct {
-                additive,
-                multiplicative,
-                xa: vec![0.0; n],
-                xm: vec![0.0; n],
-            })
+            let columns: Vec<&[f64]> = additive
+                .iter()
+                .chain(&multiplicative)
+                .map(|(_, column)| column.as_slice())
+                .collect();
+            let k = columns.len();
+            let per_segment =
+                linear.then(|| PerSegment::cost(&inputs, additive.len(), multiplicative.len()));
+            // Only look for distinct rows if they could make the direct
+            // evaluation the cheaper, and use them if they make it cheaper.
+            let cheapest_direct = Direct::cost(n, k, None).min(Direct::cost(n, k, Some(1)));
+            let rows = per_segment
+                .is_none_or(|cost| cost >= cheapest_direct)
+                .then(|| DistinctRows::new(&columns, n))
+                .filter(|rows| Direct::cost(n, k, Some(rows.len())) < Direct::cost(n, k, None));
+            let direct = Direct::cost(n, k, rows.as_ref().map(DistinctRows::len));
+            match per_segment {
+                Some(cost) if cost < direct => {
+                    Likelihood::PerSegment(PerSegment::new(&inputs, &additive, &multiplicative))
+                }
+                _ => Likelihood::Direct(Direct::new(n, additive, multiplicative, rows)),
+            }
         };
         Ok(Self { inputs, likelihood })
     }
@@ -960,16 +986,15 @@ impl PerSegment {
         })
     }
 
-    /// Whether this is likely to be faster than [`Direct`], by rough operation
-    /// counts: `2 q` for each row of each segment's `R` plus 400 for each
-    /// segment, against `2 K + 10` for each point. These were measured on
-    /// series of 300 to 9,000 points with 4 to 46 features.
-    fn is_cheaper(inputs: &Inputs<'_>, n_additive: usize, n_multiplicative: usize) -> bool {
+    /// The rough cost of an evaluation, to compare with [`Direct::cost`]:
+    /// `2 q` for each row of each segment's `R`, plus 400 for each segment.
+    /// These costs were fitted to timings of series of 300 to 9,000 points
+    /// with 4 to 46 features.
+    fn cost(inputs: &Inputs<'_>, n_additive: usize, n_multiplicative: usize) -> usize {
         let q = Self::n_coefficients(inputs, n_additive, n_multiplicative);
-        let per_segment: usize = Self::ranges(inputs)
+        Self::ranges(inputs)
             .map(|r| 2 * q * r.len().min(q) + 400)
-            .sum();
-        per_segment < inputs.y.len() * (2 * (n_additive + n_multiplicative) + 10)
+            .sum()
     }
 
     /// The residual sum of squares, adding d(rss / (2 sigma^2))/d(theta) to `grad`.
@@ -1084,6 +1109,53 @@ fn linear_trend_gradient(
 }
 
 impl Direct {
+    /// Evaluate with the columns `additive` and `multiplicative` of the `n`
+    /// points, at only the distinct `rows` if given.
+    fn new(
+        n: usize,
+        additive: Vec<(usize, Vec<f64>)>,
+        multiplicative: Vec<(usize, Vec<f64>)>,
+        rows: Option<DistinctRows>,
+    ) -> Self {
+        let Some(rows) = rows else {
+            return Self {
+                additive,
+                multiplicative,
+                of_row: None,
+                xa: vec![0.0; n],
+                xm: vec![0.0; n],
+                xa_rows: vec![],
+                xm_rows: vec![],
+            };
+        };
+        let at_rows = |columns: Vec<(usize, Vec<f64>)>| {
+            columns
+                .into_iter()
+                .map(|(k, column)| (k, rows.first.iter().map(|&i| column[i]).collect()))
+                .collect()
+        };
+        Self {
+            additive: at_rows(additive),
+            multiplicative: at_rows(multiplicative),
+            xa: vec![0.0; n],
+            xm: vec![0.0; n],
+            xa_rows: vec![0.0; rows.len()],
+            xm_rows: vec![0.0; rows.len()],
+            of_row: Some(rows.of_row),
+        }
+    }
+
+    /// The rough cost of an evaluation, to compare with [`PerSegment::cost`]:
+    /// `2 K + 10` for each point, or with `n_rows` distinct rows, 20 for each
+    /// point and `2 K` for each distinct row. These costs were fitted to
+    /// timings of series of 300 to 26,000 points with 4 to 14 features.
+    fn cost(n: usize, n_features: usize, n_rows: Option<usize>) -> usize {
+        match n_rows {
+            Some(n_rows) => 20 * n + 2 * n_features * n_rows,
+            None => n * (2 * n_features + 10),
+        }
+    }
+
     /// Compute the residual sum of squares directly, adding
     /// d(rss / (2 sigma^2))/d(theta) to `grad`.
     fn rss(&mut self, inputs: &Inputs<'_>, p: &Params<'_>, sigma2: f64, grad: &mut [f64]) -> f64 {
@@ -1092,16 +1164,30 @@ impl Direct {
         let Self {
             additive,
             multiplicative,
+            of_row,
             xa,
             xm,
+            xa_rows,
+            xm_rows,
         } = self;
-        xa.fill(0.0);
+        // `X * beta` at each distinct row, then at each point.
+        let (xa_at, xm_at) = match of_row {
+            Some(_) => (&mut *xa_rows, &mut *xm_rows),
+            None => (&mut *xa, &mut *xm),
+        };
+        xa_at.fill(0.0);
         for (k, col) in additive.iter() {
-            axpy(p.beta[*k], col, xa);
+            axpy(p.beta[*k], col, xa_at);
         }
-        xm.fill(0.0);
+        xm_at.fill(0.0);
         for (k, col) in multiplicative.iter() {
-            axpy(p.beta[*k], col, xm);
+            axpy(p.beta[*k], col, xm_at);
+        }
+        if let Some(of_row) = of_row {
+            for ((xa, xm), &r) in xa.iter_mut().zip(xm.iter_mut()).zip(&*of_row) {
+                *xa = xa_rows[r as usize];
+                *xm = xm_rows[r as usize];
+            }
         }
 
         // y ~ normal(trend .* (1 + X_sm * beta) + X_sa * beta, sigma_obs).
@@ -1148,12 +1234,25 @@ impl Direct {
             seg_grad_t[c] = sgt;
         }
 
+        // Sum the derivatives over each distinct row's points.
+        let (xa_at, xm_at) = match of_row {
+            Some(of_row) => {
+                xa_rows.fill(0.0);
+                xm_rows.fill(0.0);
+                for ((xa, xm), &r) in xa.iter().zip(xm.iter()).zip(&*of_row) {
+                    xa_rows[r as usize] += xa;
+                    xm_rows[r as usize] += xm;
+                }
+                (&*xa_rows, &*xm_rows)
+            }
+            None => (&*xa, &*xm),
+        };
         let grad_beta = &mut grad[DELTA + n_changepoints..];
         for (k, col) in additive.iter() {
-            grad_beta[*k] += dot_lanes(col, xa);
+            grad_beta[*k] += dot_lanes(col, xa_at);
         }
         for (k, col) in multiplicative.iter() {
-            grad_beta[*k] += dot_lanes(col, xm);
+            grad_beta[*k] += dot_lanes(col, xm_at);
         }
 
         // Back-propagate through the per-segment coefficients.
@@ -1921,6 +2020,48 @@ mod test {
     }
 
     #[test]
+    fn direct_matches_at_distinct_rows() {
+        for trend in [
+            TrendIndicator::Linear,
+            TrendIndicator::Logistic,
+            TrendIndicator::Flat,
+        ] {
+            // Repeat the first 6 rows of the features.
+            let mut data = data(trend, true);
+            let first = data.X[..6 * 4].to_vec();
+            for (i, row) in data.X.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                row.copy_from_slice(&first[(i % 6) * 4..][..4]);
+            }
+            let n = data.y.len();
+            let (add, mult) = (
+                feature_columns(&data, &data.s_a),
+                feature_columns(&data, &data.s_m),
+            );
+            let columns: Vec<&[f64]> = add.iter().chain(&mult).map(|(_, c)| c.as_slice()).collect();
+            let rows = DistinctRows::new(&columns, n);
+            assert_eq!(rows.len(), 6);
+            let mut model = Model::new(&data, true).unwrap();
+            let all = Direct::new(n, add.clone(), mult.clone(), None);
+            let distinct = Direct::new(n, add, mult, Some(rows));
+            model.likelihood = Likelihood::Direct(all);
+            let mut expected = vec![0.0; X.len()];
+            let f_expected = model.eval(&X, &mut expected).unwrap();
+            model.likelihood = Likelihood::Direct(distinct);
+            let mut actual = vec![0.0; X.len()];
+            let f_actual = model.eval(&X, &mut actual).unwrap();
+            // Only the derivatives with respect to `beta` are summed in a
+            // different order.
+            assert_eq!(f_actual.to_bits(), f_expected.to_bits(), "{trend:?}");
+            for (a, e) in actual.iter().zip(&expected) {
+                assert!(
+                    (a - e).abs() < 1e-12 * e.abs().max(1.0),
+                    "{trend:?}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn per_segment_matches_direct() {
         for (trend, additive, short_segments) in [
             (TrendIndicator::Linear, false, false),
@@ -1946,12 +2087,7 @@ mod test {
             );
             let mut model = Model::new(&data, true).unwrap();
             let per_segment = PerSegment::new(&model.inputs, &add, &mult);
-            let direct = Direct {
-                additive: add,
-                multiplicative: mult,
-                xa: vec![0.0; n],
-                xm: vec![0.0; n],
-            };
+            let direct = Direct::new(n, add, mult, None);
             let mut x = X.to_vec();
             for _ in 0..2 {
                 model.likelihood = Likelihood::Direct(direct.clone());

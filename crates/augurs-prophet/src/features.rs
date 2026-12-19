@@ -1,5 +1,5 @@
 //! Features used by Prophet, such as seasonality, regressors and holidays.
-use std::num::NonZeroU32;
+use std::{collections::HashMap, num::NonZeroU32};
 
 use crate::{
     positive_float::PositiveFloat, prophet::prep::ONE_DAY_IN_SECONDS_INT, ProphetOptions,
@@ -355,11 +355,65 @@ impl Seasonality {
     }
 }
 
+/// The distinct rows of a matrix, compared bit for bit.
+///
+/// Features often repeat: with sub-daily data and daily and weekly
+/// seasonality, every row is the same as the one a week before. Anything
+/// computed from a row alone then only needs computing once per distinct row.
+#[derive(Debug, Clone)]
+pub(crate) struct DistinctRows {
+    /// The index among the distinct rows of each row.
+    pub(crate) of_row: Vec<u32>,
+    /// The first row equal to each distinct row.
+    pub(crate) first: Vec<usize>,
+}
+
+impl DistinctRows {
+    /// The distinct rows of the `n` rows of `columns`. With no columns, every
+    /// row is the same.
+    pub(crate) fn new(columns: &[&[f64]], n: usize) -> Self {
+        let k = columns.len();
+        let mut bits = vec![0; n * k];
+        for (j, column) in columns.iter().enumerate() {
+            for (i, x) in column[..n].iter().enumerate() {
+                bits[i * k + j] = x.to_bits();
+            }
+        }
+        let mut index: HashMap<&[u64], u32> = HashMap::new();
+        let mut first = Vec::new();
+        let of_row = (0..n)
+            .map(|i| {
+                *index.entry(&bits[i * k..(i + 1) * k]).or_insert_with(|| {
+                    first.push(i);
+                    (first.len() - 1) as u32
+                })
+            })
+            .collect();
+        Self { of_row, first }
+    }
+
+    /// The number of distinct rows.
+    pub(crate) fn len(&self) -> usize {
+        self.first.len()
+    }
+}
+
 #[cfg(test)]
 mod test {
     use chrono::{FixedOffset, TimeZone, Utc};
 
-    use crate::features::floor_day;
+    use crate::features::{floor_day, DistinctRows};
+
+    #[test]
+    fn distinct_rows() {
+        let a = [1.0, 2.0, 1.0, 1.0, -0.0];
+        let b = [3.0, 4.0, 3.0, 5.0, 3.0];
+        let rows = DistinctRows::new(&[&a, &b], 5);
+        assert_eq!(rows.of_row, [0, 1, 0, 2, 3]);
+        assert_eq!(rows.first, [0, 1, 3, 4]);
+        let none = DistinctRows::new(&[], 3);
+        assert_eq!((none.of_row, none.first), (vec![0, 0, 0], vec![0]));
+    }
 
     #[test]
     fn floor_day_no_offset() {
