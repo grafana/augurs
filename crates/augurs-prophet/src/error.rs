@@ -76,6 +76,12 @@ pub enum Error {
     /// It is the proportion of the history in which changepoints are placed.
     #[error("Invalid changepoint range: {0}; must be greater than 0.0 and at most 1.0")]
     InvalidChangepointRange(f64),
+    /// The changepoint window's start was not before its end.
+    #[error("Changepoint window start ({0}) must be before its end ({1})")]
+    InvalidChangepointWindow(TimestampSeconds, TimestampSeconds),
+    /// No training data fell inside the changepoint window.
+    #[error("Changepoint window must overlap the training data")]
+    ChangepointWindowOutsideData,
     /// The Prophet model has not yet been fit.
     ///
     /// Fit the model first using [`Prophet::fit`](crate::Prophet::fit).

@@ -232,8 +232,11 @@ impl TrainingData {
 /// `y` (which is being predicted).
 ///
 /// That is, if your model used certain seasonality conditions or
-/// regressors, you must include them in the prediction data.
+/// regressors, you must include them in the prediction data, apart from
+/// regressors forecast by their own model (see
+/// [`Regressor::with_predictor`](crate::Regressor::with_predictor)).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct PredictionData {
     /// The number of time points in the prediction data.
     pub n: usize,
@@ -345,6 +348,11 @@ impl PredictionData {
 
     /// Add regressors.
     ///
+    /// A regressor forecast by its own model (see
+    /// [`Regressor::with_predictor`](crate::Regressor::with_predictor)) can
+    /// have NaN values, which predicting fills in. Predicting with NaN values
+    /// of any other regressor is an error.
+    ///
     /// # Errors
     ///
     /// Returns an error if the lengths of any of the regressors
@@ -357,11 +365,6 @@ impl PredictionData {
                     a: self.ds.len(),
                     b_name: name.clone(),
                     b: reg.len(),
-                });
-            }
-            if reg.iter().any(|x| x.is_nan()) {
-                return Err(Error::NaNValue {
-                    column: name.clone(),
                 });
             }
         }

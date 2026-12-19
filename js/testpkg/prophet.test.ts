@@ -64,12 +64,41 @@ describe('Prophet', () => {
     expect(preds.yhat.point).toHaveLength(y.length);
   });
 
+  it('places changepoints inside changepointWindow', () => {
+    const windowed = new Prophet({ changepointWindow: [ds[0], ds[11]] });
+    windowed.fit({ ds, y });
+    expect(windowed.predict().yhat.point).toHaveLength(y.length);
+    const outside = new Prophet({ changepointWindow: [ds[23] + 1, ds[23] + 2] });
+    expect(() => outside.fit({ ds, y })).toThrow(/overlap the training data/);
+  });
+
   it('returns regular arrays', () => {
     const prophet = new Prophet({ optimizer });
     prophet.fit({ ds, y });
     const preds = prophet.predict();
     expect(preds.yhat.point).toHaveLength(y.length);
     expect(preds.yhat.point).toBeInstanceOf(Array);
+  });
+
+  it('samples with MCMC', () => {
+    const n = 120;
+    const dailyDs = Array.from({ length: n }, (_, i) => START_TIMESTAMP + i * 86400);
+    const dailyY = dailyDs.map((_, i) => 10 + 0.05 * i + Math.sin((2 * Math.PI * i) / 7) + 0.1 * Math.cos(i * 1.7));
+    const map = new Prophet({ intervalWidth: 0.8 });
+    map.fit({ ds: dailyDs, y: dailyY });
+    const mcmc = new Prophet({ intervalWidth: 0.8, mcmcSamples: 100 });
+    mcmc.fit({ ds: dailyDs, y: dailyY });
+    const expected = map.predict().yhat.point;
+    const preds = mcmc.predict();
+    preds.yhat.point.forEach((p, i) => expect(Math.abs(p - expected[i])).toBeLessThan(0.5));
+    // Unlike the optimized model's, the seasonalities' intervals have width.
+    const weekly = preds.seasonalities.get('weekly')!.intervals!;
+    weekly.upper.forEach((u, i) => expect(u).toBeGreaterThan(weekly.lower[i]));
+  });
+
+  it("can't sample with a custom optimizer", () => {
+    const prophet = new Prophet({ optimizer, mcmcSamples: 100 });
+    expect(() => prophet.fit({ ds, y })).toThrow(/does not support MCMC/);
   });
 
   describe('holidays', () => {
@@ -81,6 +110,30 @@ describe('Prophet', () => {
         ["Christmas", { occurrences }],
       ]);
       new Prophet({ optimizer, holidays });
+    });
+
+    it('gives each day of a window its own effect', () => {
+      const day = 86400;
+      const start = new Date('2024-01-01').getTime() / 1000;
+      const ds = Array.from({ length: 120 }, (_, i) => start + i * day);
+      const launch = start + 60 * day;
+      // The day before the launch is 1 higher, the launch 2 and the day after 3.
+      const y = ds.map((d) => (d - launch) / day).map((t) => (Math.abs(t) <= 1 ? t + 2 : 0));
+      const holidays = new Map([
+        ["launch", { occurrences: [{ start: launch, end: launch + day, lowerWindow: -1, upperWindow: 1 }] }],
+      ]);
+      const prophet = new Prophet({ holidays, uncertaintySamples: 0 });
+      prophet.fit({ ds, y });
+      const effect = prophet.predict().holidays.get("launch")!.point;
+      [1, 2, 3].forEach((expected, i) => expect(effect[59 + i]).toBeCloseTo(expected, 1));
+      expect(effect[0]).toBe(0);
+    });
+
+    it('rejects invalid windows', () => {
+      const holidays = new Map([
+        ["launch", { occurrences: [{ start: 0, end: 86400, lowerWindow: 1 }] }],
+      ]);
+      expect(() => new Prophet({ holidays })).toThrow(/lowerWindow must be <= 0/);
     });
   });
 

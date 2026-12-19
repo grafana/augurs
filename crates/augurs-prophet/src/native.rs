@@ -16,8 +16,14 @@
 
 use std::collections::VecDeque;
 
-use crate::optimizer::{
-    Algorithm, Data, Error, InitialParams, OptimizeOpts, OptimizedParams, Optimizer, TrendIndicator,
+use rand::{rngs::StdRng, Rng, SeedableRng};
+
+use crate::{
+    nuts,
+    optimizer::{
+        Algorithm, Data, Error, InitialParams, OptimizeOpts, OptimizedParams, Optimizer,
+        SampleOpts, Samples, TrendIndicator,
+    },
 };
 
 /// An [`Optimizer`] for the Prophet model written in pure Rust.
@@ -73,21 +79,7 @@ impl Optimizer for NativeOptimizer {
             tracing::warn!("NativeOptimizer does not implement BFGS; using L-BFGS instead");
         }
         let mut model = Model::new(data, opts.jacobian.unwrap_or(false))?;
-        let inputs = &model.inputs;
-        if init.delta.len() != inputs.n_changepoints || init.beta.len() != inputs.n_regressors {
-            return Err(Error::string(format!(
-                "initial parameters have {} deltas and {} betas, expected {} and {}",
-                init.delta.len(),
-                init.beta.len(),
-                inputs.n_changepoints,
-                inputs.n_regressors,
-            )));
-        }
-        let mut x0 = Vec::with_capacity(inputs.n_params());
-        x0.extend([init.k, init.m]);
-        x0.extend_from_slice(&init.delta);
-        x0.extend_from_slice(&init.beta);
-        x0.push(f64::from(init.sigma_obs).ln());
+        let x0 = initial_point(init, &model.inputs)?;
 
         let settings = Settings::new(opts);
         let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
@@ -113,6 +105,167 @@ impl Optimizer for NativeOptimizer {
             trend: model.trend(&p),
         })
     }
+
+    /// Sample with a port of Stan's No-U-Turn sampler, as CmdStan's
+    /// `sample` method does by default: see [`SampleOpts`] for the options.
+    ///
+    /// As in Stan, `sigma_obs` is sampled on the log scale with the
+    /// Jacobian adjustment. Chains run in parallel threads, except on
+    /// WebAssembly where they run one after another.
+    fn sample(
+        &self,
+        init: &InitialParams,
+        data: &Data,
+        opts: &SampleOpts,
+    ) -> Result<Samples, Error> {
+        let model = Model::new(data, true)?;
+        let x0 = initial_point(init, &model.inputs)?;
+        let delta = opts.adapt_delta.unwrap_or(0.8);
+        if !(delta > 0.0 && delta < 1.0) {
+            return Err(Error::string(format!(
+                "adapt_delta must be between 0 and 1, got {delta}"
+            )));
+        }
+        let (chains, max_depth) = (opts.chains.unwrap_or(4), opts.max_treedepth.unwrap_or(10));
+        if chains == 0 || max_depth == 0 || opts.samples == Some(0) {
+            return Err(Error::static_str(
+                "chains, samples and max_treedepth must be positive",
+            ));
+        }
+        let settings = nuts::Settings {
+            warmup: opts.warmup.unwrap_or(1000),
+            samples: opts.samples.unwrap_or(1000),
+            max_depth,
+            delta,
+        };
+        // Seed each chain from a generator seeded with `seed`, so runs with
+        // different seeds don't share chains.
+        let mut seeds = StdRng::seed_from_u64(opts.seed.unwrap_or_else(rand::random));
+        let seeds = (0..chains).map(|_| seeds.next_u64()).collect::<Vec<_>>();
+        let chains = run_chains(chains, |chain| {
+            let mut model = model.clone();
+            let rng = StdRng::seed_from_u64(seeds[chain as usize]);
+            // `Error` isn't `Send`, so errors cross the thread boundary as strings.
+            nuts::sample(
+                move |x: &[f64], g: &mut [f64]| model.eval(x, g),
+                rng,
+                &x0,
+                &settings,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Error::string)?;
+
+        for (i, c) in chains.iter().enumerate() {
+            tracing::debug!(
+                chain = i,
+                stepsize = c.stepsize,
+                n_leapfrog = c.n_leapfrog,
+                "finished sampling"
+            );
+        }
+        let n_draws = chains.len() * settings.samples as usize;
+        let divergences: u32 = chains.iter().map(|c| c.divergences).sum();
+        if divergences > 0 {
+            tracing::warn!(
+                "{divergences} of {n_draws} draws ended in a divergence; \
+                 increasing adapt_delta may remove them"
+            );
+        }
+        let max_depth_hits: u32 = chains.iter().map(|c| c.max_depth_hits).sum();
+        if max_depth_hits > 0 {
+            tracing::warn!(
+                "{max_depth_hits} of {n_draws} draws hit the maximum tree depth of {}",
+                settings.max_depth
+            );
+        }
+
+        let inputs = &model.inputs;
+        let mut samples = Samples {
+            k: Vec::with_capacity(n_draws),
+            m: Vec::with_capacity(n_draws),
+            sigma_obs: Vec::with_capacity(n_draws),
+            delta: Vec::with_capacity(n_draws),
+            beta: Vec::with_capacity(n_draws),
+            divergences,
+            max_treedepth_hits: max_depth_hits,
+        };
+        for draw in chains.iter().flat_map(|c| c.draws.chunks_exact(x0.len())) {
+            let p = inputs.unpack(draw);
+            let sigma_obs = p.log_sigma.exp();
+            samples.k.push(p.k);
+            samples.m.push(p.m);
+            samples.sigma_obs.push(sigma_obs.try_into().map_err(|_| {
+                Error::string(format!("sampling produced invalid sigma_obs {sigma_obs}"))
+            })?);
+            samples.delta.push(p.delta.to_vec());
+            samples.beta.push(p.beta.to_vec());
+        }
+        Ok(samples)
+    }
+}
+
+/// The parameter vector for `init`.
+fn initial_point(init: &InitialParams, inputs: &Inputs<'_>) -> Result<Vec<f64>, Error> {
+    if init.delta.len() != inputs.n_changepoints || init.beta.len() != inputs.n_regressors {
+        return Err(Error::string(format!(
+            "initial parameters have {} deltas and {} betas, expected {} and {}",
+            init.delta.len(),
+            init.beta.len(),
+            inputs.n_changepoints,
+            inputs.n_regressors,
+        )));
+    }
+    let mut x0 = Vec::with_capacity(inputs.n_params());
+    x0.extend([init.k, init.m]);
+    x0.extend_from_slice(&init.delta);
+    x0.extend_from_slice(&init.beta);
+    x0.push(f64::from(init.sigma_obs).ln());
+    Ok(x0)
+}
+
+/// Run `run` for each chain, in parallel where there are threads: like
+/// CmdStanPy, at most as many at once as there are cores.
+#[cfg(not(target_family = "wasm"))]
+fn run_chains<T: Send>(chains: u32, run: impl Fn(u32) -> T + Sync) -> Vec<T> {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex,
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(chains as usize);
+    let next = AtomicU32::new(0);
+    let results: Vec<Mutex<Option<T>>> = (0..chains).map(|_| Mutex::new(None)).collect();
+    // A panic in a chain panics here, once every worker has stopped.
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let chain = next.fetch_add(1, Ordering::Relaxed);
+                if chain >= chains {
+                    break;
+                }
+                let result = run(chain);
+                *results[chain as usize].lock().expect("not poisoned") = Some(result);
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| {
+            r.into_inner()
+                .expect("not poisoned")
+                .expect("every chain ran")
+        })
+        .collect()
+}
+
+/// Run `run` for each chain, one after another.
+#[cfg(target_family = "wasm")]
+fn run_chains<T>(chains: u32, run: impl Fn(u32) -> T) -> Vec<T> {
+    (0..chains).map(run).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -146,14 +299,14 @@ const DELTA: usize = 2;
 ///   design matrix, where `P` is the number of parameters. This is the
 ///   default Prophet configuration.
 /// - Otherwise it costs `O(T * K + S)` per evaluation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Model<'a> {
     inputs: Inputs<'a>,
     likelihood: Likelihood,
 }
 
 /// The data, and things derived from it which don't change between evaluations.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Inputs<'a> {
     y: &'a [f64],
     t: &'a [f64],
@@ -171,7 +324,7 @@ struct Inputs<'a> {
 }
 
 /// How to evaluate the likelihood.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Likelihood {
     /// The mean is `D * theta` for a fixed design matrix `D`, where `theta` is
     /// every parameter except `log(sigma_obs)`. With the (thin) QR
@@ -187,7 +340,7 @@ enum Likelihood {
 }
 
 /// Data and scratch space for evaluating the likelihood directly.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Direct {
     /// The additive regressors `X[:, k] * s_a[k]` that aren't all zero, as `(k, column)`.
     additive: Vec<(usize, Vec<f64>)>,
@@ -360,7 +513,7 @@ impl<'a> Model<'a> {
 }
 
 /// Precomputed data for the projected likelihood: see [`Likelihood::Projected`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Projected {
     /// `R`, row-major with shape `(rows, P)`; upper triangular.
     r: Vec<f64>,

@@ -7,9 +7,10 @@ time series forecasting library.
 
 This crate has been tested fairly thoroughly but Prophet contains a lot of options - please [report any bugs][bugs] you find!
 
-Currently, only MLE/MAP based optimization is supported. This means that uncertainty in seasonality components isn't modeled.
-Contributions to add sampling capabilities are welcome - please get in touch in the
-[issue tracker][feature request] if you're interested in this.
+`Prophet::fit` finds the MLE or MAP estimate of the parameters, as Prophet does by default.
+`Prophet::fit_mcmc` instead does full Bayesian inference with MCMC, like Prophet's `mcmc_samples`
+option, so the intervals also cover uncertainty in the seasonalities and other components.
+`NativeOptimizer` samples with a port of Stan's No-U-Turn sampler.
 
 ## Example
 
@@ -67,8 +68,8 @@ The component is built from the
 [`components/cpp/prophet-wasmstan`][repo-dir] directory of the `augurs`
 repository.
 
-This is deprecated in favour of `NativeOptimizer`, and will be removed once
-`NativeOptimizer` supports sampling.
+This is deprecated in favour of `NativeOptimizer`, which also samples, and will
+be removed in a future release.
 
 ### `cmdstan` (deprecated)
 
@@ -77,8 +78,8 @@ Prophet Stan model binary, passing data to and from it over the filesystem.
 This mimics the approach taken by the Python library. See the `cmdstan`
 module for details on how to obtain the model binary.
 
-This is deprecated in favour of `NativeOptimizer`, and will be removed once
-`NativeOptimizer` supports sampling.
+This is deprecated in favour of `NativeOptimizer`, which also samples, and will
+be removed in a future release.
 
 ## Saving fitted models
 
@@ -93,7 +94,6 @@ package. Some changes have been made to make the APIs more idiomatic
 Rust or to take advantage of the type system.
 
 [bugs]: https://github.com/grafana/augurs/issues/new?labels=bug%2Cprophet
-[feature request]: https://github.com/grafana/augurs/issues/new?labels=enhancement%2Cprophet
 [Prophet]: https://facebook.github.io/prophet/
 [Stan]: https://mc-stan.org/
 [WASM components]: https://component-model.bytecodealliance.org/

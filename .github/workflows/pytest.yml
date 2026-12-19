@@ -35,3 +35,7 @@ jobs:
         run: uv sync --project crates/pyaugurs --all-extras --dev
       - name: Run tests
         run: uv run --project crates/pyaugurs pytest crates/pyaugurs/tests
+      - name: Run prophet's own tests with the augurs backend
+        run: |
+          tests=$(uv run --project crates/pyaugurs python -c 'import os, prophet; print(os.path.join(os.path.dirname(prophet.__file__), "tests"))')
+          PYTHONPATH=crates/pyaugurs/tests uv run --project crates/pyaugurs pytest -p prophet_suite -p no:cacheprovider "$tests" --backend AUGURS
