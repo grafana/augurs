@@ -235,6 +235,28 @@ impl Optimizer for NativeOptimizer {
     }
 }
 
+/// The columns `X[:, k] * indicators[k]` that aren't all zero, as `(k, column)`.
+fn feature_columns(data: &Data, indicators: &[i32]) -> Vec<(usize, Vec<f64>)> {
+    let n_regressors = indicators.len();
+    indicators
+        .iter()
+        .enumerate()
+        .filter(|(_, &s)| s != 0)
+        .map(|(k, &s)| {
+            let scale = f64::from(s);
+            let column: Vec<f64> = data
+                .X
+                .iter()
+                .skip(k)
+                .step_by(n_regressors)
+                .map(|x| x * scale)
+                .collect();
+            (k, column)
+        })
+        .filter(|(_, col)| col.iter().any(|&x| x != 0.0))
+        .collect()
+}
+
 /// The parameter vector for `init`.
 fn initial_point(init: &InitialParams, inputs: &Inputs<'_>) -> Result<Vec<f64>, Error> {
     if init.delta.len() != inputs.n_changepoints || init.beta.len() != inputs.n_regressors {
@@ -415,13 +437,17 @@ const DELTA: usize = 2;
 /// changepoint matrix, each evaluation computes each segment's rate and
 /// offset with running sums.
 ///
-/// The likelihood is evaluated in one of two ways:
+/// The likelihood is evaluated in one of three ways:
 ///
 /// - If the mean is linear in the parameters (a linear or flat trend and no
 ///   multiplicative features) the residual sum of squares is a quadratic
 ///   function of them, computed in `O(P^2)` from a QR decomposition of the
 ///   design matrix, where `P` is the number of parameters. This is the
 ///   default Prophet configuration.
+/// - With a linear or flat trend and multiplicative features, the mean is
+///   linear within each trend segment in products of the parameters, so each
+///   segment is projected in the same way, if that's cheaper than the next
+///   option: see [`PerSegment`].
 /// - Otherwise it costs `O(T * K + S)` per evaluation.
 #[derive(Debug, Clone)]
 struct Model<'a> {
@@ -459,8 +485,36 @@ enum Likelihood {
     /// Both terms are sums of squares, so this loses no precision to
     /// cancellation, and it holds even if `D` is rank deficient.
     Projected(Projected),
+    /// Project each trend segment separately, for a linear or flat trend with
+    /// multiplicative features: see [`PerSegment`].
+    PerSegment(PerSegment),
     /// Compute the mean at every point.
     Direct(Direct),
+}
+
+/// The projected likelihood for a linear or flat trend with multiplicative
+/// features.
+///
+/// Within trend segment `c` the mean,
+/// `(rate_c * t + offset_c) * (1 + X_m * beta_m) + X_a * beta_a`, is linear in
+/// `w_c = [rate_c, rate_c * beta_m, offset_c, offset_c * beta_m, beta_a]`,
+/// whose columns are `[t, t * X_m, 1, X_m, X_a]`. So each segment's residual
+/// sum of squares can be projected as in [`Likelihood::Projected`], costing
+/// `O(q^2)` per evaluation for `q` coefficients rather than `O(n_c * K)` for
+/// its `n_c` points. A flat trend is one segment without the `t` columns.
+#[derive(Debug, Clone)]
+struct PerSegment {
+    segments: Vec<Projected>,
+    /// The indices in `beta` of the multiplicative and additive features.
+    multiplicative: Vec<usize>,
+    additive: Vec<usize>,
+    /// Scratch space for `w_c`, and for the gradient with respect to it.
+    w: Vec<f64>,
+    grad_w: Vec<f64>,
+    /// Scratch space for the derivatives with respect to each segment's
+    /// rate and offset.
+    grad_rate: Vec<f64>,
+    grad_offset: Vec<f64>,
 }
 
 /// Data and scratch space for evaluating the likelihood directly.
@@ -544,25 +598,8 @@ impl<'a> Model<'a> {
             *s = n;
         }
 
-        let column = |k: usize, scale: f64| -> Vec<f64> {
-            data.X
-                .iter()
-                .skip(k)
-                .step_by(n_regressors)
-                .map(|x| x * scale)
-                .collect()
-        };
-        let columns = |indicators: &[i32]| -> Vec<(usize, Vec<f64>)> {
-            indicators
-                .iter()
-                .enumerate()
-                .filter(|(_, &s)| s != 0)
-                .map(|(k, &s)| (k, column(k, f64::from(s))))
-                .filter(|(_, col)| col.iter().any(|&x| x != 0.0))
-                .collect()
-        };
-        let additive = columns(&data.s_a);
-        let multiplicative = columns(&data.s_m);
+        let additive = feature_columns(data, &data.s_a);
+        let multiplicative = feature_columns(data, &data.s_m);
 
         let inputs = Inputs {
             y: &data.y,
@@ -583,6 +620,8 @@ impl<'a> Model<'a> {
         );
         let likelihood = if linear && multiplicative.is_empty() {
             Likelihood::projected(&inputs, &additive)
+        } else if linear && PerSegment::is_cheaper(&inputs, additive.len(), multiplicative.len()) {
+            Likelihood::PerSegment(PerSegment::new(&inputs, &additive, &multiplicative))
         } else {
             Likelihood::Direct(Direct {
                 additive,
@@ -606,6 +645,7 @@ impl<'a> Model<'a> {
         grad.fill(0.0);
         let rss = match &mut self.likelihood {
             Likelihood::Projected(projected) => projected.rss(&x[..inputs.n_theta()], sigma2, grad),
+            Likelihood::PerSegment(per_segment) => per_segment.rss(inputs, &p, sigma2, grad),
             Likelihood::Direct(direct) => direct.rss(inputs, &p, sigma2, grad),
         };
 
@@ -673,9 +713,17 @@ impl Likelihood {
             d[j * n..(j + 1) * n].copy_from_slice(col);
         }
 
-        // Householder QR, applying the reflections to `y` as we go.
+        Self::Projected(Projected::new(d, n, p, inputs.y))
+    }
+}
+
+impl Projected {
+    /// Project `y` onto the columns of the column-major `n x p` matrix `d`,
+    /// with a Householder QR decomposition, applying the reflections to `y`
+    /// as it goes.
+    fn new(mut d: Vec<f64>, n: usize, p: usize, y: &[f64]) -> Self {
         let rows = n.min(p);
-        let mut y = inputs.y.to_vec();
+        let mut y = y.to_vec();
         let mut r = vec![0.0; rows * p];
         for j in 0..rows {
             let (left, right) = d.split_at_mut((j + 1) * n);
@@ -707,17 +755,15 @@ impl Likelihood {
         }
         let c0 = dot_lanes(&y[rows..], &y[rows..]);
         y.truncate(rows);
-        Self::Projected(Projected {
+        Self {
             r,
             rows,
             z: y,
             c0,
             resid: vec![0.0; rows],
-        })
+        }
     }
-}
 
-impl Projected {
     /// The Hessian of the negative log density at `x`, row-major, apart
     /// from the changepoints' Laplace priors, whose curvature is zero except
     /// at their kink. Each changepoint gets the precision of its prior
@@ -854,6 +900,189 @@ impl Inputs<'_> {
     }
 }
 
+impl PerSegment {
+    fn new(
+        inputs: &Inputs<'_>,
+        additive: &[(usize, Vec<f64>)],
+        multiplicative: &[(usize, Vec<f64>)],
+    ) -> Self {
+        let linear = inputs.trend_indicator == TrendIndicator::Linear;
+        let q = Self::n_coefficients(inputs, additive.len(), multiplicative.len());
+        let segments: Vec<_> = Self::ranges(inputs)
+            .map(|range| {
+                let n = range.len();
+                let t = &inputs.t[range.clone()];
+                let mut d = Vec::with_capacity(n * q);
+                if linear {
+                    d.extend_from_slice(t);
+                    for (_, x) in multiplicative {
+                        d.extend(t.iter().zip(&x[range.clone()]).map(|(t, x)| t * x));
+                    }
+                }
+                d.resize(d.len() + n, 1.0);
+                for (_, x) in multiplicative.iter().chain(additive) {
+                    d.extend_from_slice(&x[range.clone()]);
+                }
+                Projected::new(d, n, q, &inputs.y[range])
+            })
+            .collect();
+        Self {
+            multiplicative: multiplicative.iter().map(|(k, _)| *k).collect(),
+            additive: additive.iter().map(|(k, _)| *k).collect(),
+            w: vec![0.0; q],
+            grad_w: vec![0.0; q],
+            grad_rate: vec![0.0; segments.len()],
+            grad_offset: vec![0.0; segments.len()],
+            segments,
+        }
+    }
+
+    /// The number of coefficients in each segment, `w_c`.
+    fn n_coefficients(inputs: &Inputs<'_>, n_additive: usize, n_multiplicative: usize) -> usize {
+        let trend = if inputs.trend_indicator == TrendIndicator::Linear {
+            2
+        } else {
+            1
+        };
+        trend * (1 + n_multiplicative) + n_additive
+    }
+
+    /// The points in each segment: all of them for a flat trend.
+    fn ranges<'a>(inputs: &'a Inputs<'_>) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+        let linear = inputs.trend_indicator == TrendIndicator::Linear;
+        let n_segments = if linear { inputs.n_changepoints + 1 } else { 1 };
+        (0..n_segments).map(move |c| {
+            if linear {
+                inputs.segment(c)
+            } else {
+                0..inputs.y.len()
+            }
+        })
+    }
+
+    /// Whether this is likely to be faster than [`Direct`], by rough operation
+    /// counts: `2 q` for each row of each segment's `R` plus 400 for each
+    /// segment, against `2 K + 10` for each point. These were measured on
+    /// series of 300 to 9,000 points with 4 to 46 features.
+    fn is_cheaper(inputs: &Inputs<'_>, n_additive: usize, n_multiplicative: usize) -> bool {
+        let q = Self::n_coefficients(inputs, n_additive, n_multiplicative);
+        let per_segment: usize = Self::ranges(inputs)
+            .map(|r| 2 * q * r.len().min(q) + 400)
+            .sum();
+        per_segment < inputs.y.len() * (2 * (n_additive + n_multiplicative) + 10)
+    }
+
+    /// The residual sum of squares, adding d(rss / (2 sigma^2))/d(theta) to `grad`.
+    // Inlining this into `Model::eval` makes `Direct::rss` there about 20%
+    // slower on short series, presumably by changing how LLVM optimizes it.
+    #[inline(never)]
+    fn rss(&mut self, inputs: &Inputs<'_>, p: &Params<'_>, sigma2: f64, grad: &mut [f64]) -> f64 {
+        let linear = inputs.trend_indicator == TrendIndicator::Linear;
+        let seg = inputs.segments(p);
+        let Self {
+            segments,
+            multiplicative,
+            additive,
+            w,
+            grad_w,
+            grad_rate,
+            grad_offset,
+        } = self;
+        // The rate block is empty for a flat trend.
+        let block = 1 + multiplicative.len();
+        let rate_block = if linear { block } else { 0 };
+        let (grad_trend, grad_beta) = grad.split_at_mut(DELTA + inputs.n_changepoints);
+        let mut rss = 0.0;
+        for (c, segment) in segments.iter_mut().enumerate() {
+            let (rate, offset) = (seg.rate[c], seg.offset[c]);
+            let (w_rate, rest) = w.split_at_mut(rate_block);
+            let (w_offset, w_additive) = rest.split_at_mut(block);
+            lift(rate, p.beta, multiplicative, w_rate);
+            lift(offset, p.beta, multiplicative, w_offset);
+            for (w, &k) in w_additive.iter_mut().zip(additive.iter()) {
+                *w = p.beta[k];
+            }
+            grad_w.fill(0.0);
+            rss += segment.rss(w, sigma2, grad_w);
+            let (g_rate, rest) = grad_w.split_at(rate_block);
+            let (g_offset, g_additive) = rest.split_at(block);
+            grad_rate[c] = unlift(rate, p.beta, multiplicative, g_rate, grad_beta);
+            grad_offset[c] = unlift(offset, p.beta, multiplicative, g_offset, grad_beta);
+            for (g, &k) in g_additive.iter().zip(additive.iter()) {
+                grad_beta[k] += g;
+            }
+        }
+        let (grad_k, rest) = grad_trend.split_first_mut().expect("grad has k");
+        let (grad_m, grad_delta) = rest.split_first_mut().expect("grad has m");
+        if linear {
+            linear_trend_gradient(
+                inputs.t_change,
+                grad_rate,
+                grad_offset,
+                grad_k,
+                grad_m,
+                grad_delta,
+            );
+        } else {
+            *grad_m += grad_offset[0];
+        }
+        rss
+    }
+}
+
+/// Write `[s, s * beta[k] for k in multiplicative]` to `w`, unless it's empty.
+fn lift(s: f64, beta: &[f64], multiplicative: &[usize], w: &mut [f64]) {
+    if let Some((first, rest)) = w.split_first_mut() {
+        *first = s;
+        for (w, &k) in rest.iter_mut().zip(multiplicative) {
+            *w = s * beta[k];
+        }
+    }
+}
+
+/// The derivative with respect to `s` given `grad_w`, the gradient with
+/// respect to [`lift`]'s `w`, adding the derivatives with respect to `beta`
+/// to `grad_beta`.
+fn unlift(
+    s: f64,
+    beta: &[f64],
+    multiplicative: &[usize],
+    grad_w: &[f64],
+    grad_beta: &mut [f64],
+) -> f64 {
+    let Some((first, rest)) = grad_w.split_first() else {
+        return 0.0;
+    };
+    let mut grad_s = *first;
+    for (g, &k) in rest.iter().zip(multiplicative) {
+        grad_s += beta[k] * g;
+        grad_beta[k] += s * g;
+    }
+    grad_s
+}
+
+/// Back-propagate the derivatives with respect to each segment's rate and
+/// offset of a linear trend to `k`, `m` and the changepoints.
+fn linear_trend_gradient(
+    t_change: &[f64],
+    grad_rate: &[f64],
+    grad_offset: &[f64],
+    grad_k: &mut f64,
+    grad_m: &mut f64,
+    grad_delta: &mut [f64],
+) {
+    let (mut rate_adj, mut offset_adj) = (0.0, 0.0);
+    for c in (0..grad_rate.len()).rev() {
+        rate_adj += grad_rate[c];
+        offset_adj += grad_offset[c];
+        if c > 0 {
+            grad_delta[c - 1] += rate_adj - t_change[c - 1] * offset_adj;
+        }
+    }
+    *grad_k += rate_adj;
+    *grad_m += offset_adj;
+}
+
 impl Direct {
     /// Compute the residual sum of squares directly, adding
     /// d(rss / (2 sigma^2))/d(theta) to `grad`.
@@ -938,16 +1167,7 @@ impl Direct {
         match trend_indicator {
             TrendIndicator::Flat => *grad_m += seg_grad.iter().sum::<f64>(),
             TrendIndicator::Linear => {
-                let (mut rate_adj, mut offset_adj) = (0.0, 0.0);
-                for c in (0..=n_changepoints).rev() {
-                    rate_adj += seg_grad_t[c];
-                    offset_adj += seg_grad[c];
-                    if c > 0 {
-                        grad_delta[c - 1] += rate_adj - t_change[c - 1] * offset_adj;
-                    }
-                }
-                *grad_k += rate_adj;
-                *grad_m += offset_adj;
+                linear_trend_gradient(t_change, &seg_grad_t, &seg_grad, grad_k, grad_m, grad_delta);
             }
             TrendIndicator::Logistic => {
                 // Adjoints of each segment's rate and offset.
@@ -1534,7 +1754,10 @@ mod test {
 
     /// Test data, with multiplicative features only if `multiplicative`.
     fn data(trend_indicator: TrendIndicator, multiplicative: bool) -> Data {
-        let n = 60;
+        data_with_len(trend_indicator, multiplicative, 60)
+    }
+
+    fn data_with_len(trend_indicator: TrendIndicator, multiplicative: bool, n: usize) -> Data {
         let n_regressors = 4;
         let t: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
         let y: Vec<f64> = t
@@ -1681,6 +1904,77 @@ mod test {
         // Only projected likelihoods are whitened.
         let logistic = data(TrendIndicator::Logistic, false);
         assert!(Whitening::new(&Model::new(&logistic, true).unwrap(), &X).is_none());
+    }
+
+    #[test]
+    fn per_segment_is_used_for_long_segments() {
+        let uses_per_segment = |trend, n| {
+            let data = data_with_len(trend, true, n);
+            let model = Model::new(&data, false).unwrap();
+            matches!(model.likelihood, Likelihood::PerSegment(_))
+        };
+        for trend in [TrendIndicator::Linear, TrendIndicator::Flat] {
+            assert!(!uses_per_segment(trend, 20), "{trend:?}");
+            assert!(uses_per_segment(trend, 3000), "{trend:?}");
+        }
+        assert!(!uses_per_segment(TrendIndicator::Logistic, 3000));
+    }
+
+    #[test]
+    fn per_segment_matches_direct() {
+        for (trend, additive, short_segments) in [
+            (TrendIndicator::Linear, false, false),
+            (TrendIndicator::Linear, true, false),
+            (TrendIndicator::Linear, true, true),
+            (TrendIndicator::Flat, false, false),
+            (TrendIndicator::Flat, true, false),
+        ] {
+            let mut data = data(trend, true);
+            if !additive {
+                data.s_a = vec![0; 4];
+                data.s_m = vec![1; 4];
+            }
+            if short_segments {
+                // Segments of 12, 1, 0 and 47 points, so two have fewer
+                // points than coefficients.
+                data.t_change = vec![0.2, 0.205, 0.21];
+            }
+            let n = data.y.len();
+            let (add, mult) = (
+                feature_columns(&data, &data.s_a),
+                feature_columns(&data, &data.s_m),
+            );
+            let mut model = Model::new(&data, true).unwrap();
+            let per_segment = PerSegment::new(&model.inputs, &add, &mult);
+            let direct = Direct {
+                additive: add,
+                multiplicative: mult,
+                xa: vec![0.0; n],
+                xm: vec![0.0; n],
+            };
+            let mut x = X.to_vec();
+            for _ in 0..2 {
+                model.likelihood = Likelihood::Direct(direct.clone());
+                let mut expected = vec![0.0; x.len()];
+                let f_expected = model.eval(&x, &mut expected).unwrap();
+                model.likelihood = Likelihood::PerSegment(per_segment.clone());
+                let mut actual = vec![0.0; x.len()];
+                let f_actual = model.eval(&x, &mut actual).unwrap();
+                let msg = format!("{trend:?}, additive={additive}, short={short_segments}");
+                assert!(
+                    (f_actual - f_expected).abs() < 1e-9 * f_expected.abs(),
+                    "{msg}: {f_actual} vs {f_expected}"
+                );
+                for (a, e) in actual.iter().zip(&expected) {
+                    assert!(
+                        (a - e).abs() < 1e-8 * e.abs().max(1.0),
+                        "{msg}: {actual:?} vs {expected:?}"
+                    );
+                }
+                // And at a point with larger, negative effects.
+                x.iter_mut().for_each(|x| *x *= -2.0);
+            }
+        }
     }
 
     #[test]
@@ -2065,7 +2359,7 @@ mod test_stan {
     use super::*;
     use crate::{
         testdata::daily_univariate_ts, wasmstan::WasmstanOptimizer, FeatureMode, GrowthType,
-        Prophet, ProphetOptions,
+        Prophet, ProphetOptions, TrainingData,
     };
 
     type Call = (InitialParams, Data, OptimizedParams);
@@ -2085,6 +2379,20 @@ mod test_stan {
             *self.1.lock().unwrap() = Some((init.clone(), data.clone(), out.clone()));
             Ok(out)
         }
+    }
+
+    /// A week of 5-minute data with daily seasonality.
+    fn five_minute() -> TrainingData {
+        let n = 7 * 288;
+        let ds = (0..n).map(|i| 1_700_000_000 + 300 * i as i64).collect();
+        let y = (0..n)
+            .map(|i| {
+                let day = i as f64 / 288.0;
+                (100.0 + day) * (1.0 + 0.2 * (day * std::f64::consts::TAU).sin())
+                    + 3.0 * (i as f64 * 1.7).sin()
+            })
+            .collect();
+        TrainingData::new(ds, y).unwrap()
     }
 
     fn pack(p: &OptimizedParams) -> Vec<f64> {
@@ -2136,6 +2444,15 @@ mod test_stan {
                     ..Default::default()
                 },
                 data.clone(),
+            ),
+            // Long enough to project each trend segment separately.
+            (
+                "multiplicative, 5-minute",
+                ProphetOptions {
+                    seasonality_mode: FeatureMode::Multiplicative,
+                    ..Default::default()
+                },
+                five_minute(),
             ),
         ];
         for (name, opts, data) in cases {
