@@ -58,6 +58,7 @@ pub(super) enum ComponentName {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct ComponentColumns {
     pub(super) additive: Vec<i32>,
     pub(super) multiplicative: Vec<i32>,

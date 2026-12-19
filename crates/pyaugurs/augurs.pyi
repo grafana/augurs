@@ -1,8 +1,11 @@
 import abc
-from typing import Any, Literal, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Sequence, overload
 
 import numpy as np
 import numpy.typing as npt
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 class TrendModel(abc.ABC):
     def fit(self, y: npt.NDArray[np.float64]) -> None:
@@ -239,7 +242,7 @@ class Prophet:
 
     def fit(
         self,
-        df: Mapping[str, npt.ArrayLike],
+        df: pd.DataFrame | Mapping[str, npt.ArrayLike],
         *,
         algorithm: str = "LBFGS",
         iter: int = 2000,
@@ -271,17 +274,29 @@ class Prophet:
         Raises `RuntimeError` if the optimization or sampling fails.
         """
 
+    @overload
+    def predict(self, df: pd.DataFrame) -> pd.DataFrame: ...
+    @overload
+    def predict(self, df: Mapping[str, npt.ArrayLike]) -> dict[str, npt.NDArray[Any]]: ...
+    @overload
+    def predict(self, df: None = None) -> dict[str, npt.NDArray[Any]] | pd.DataFrame: ...
     def predict(
-        self, df: Mapping[str, npt.ArrayLike] | None = None
-    ) -> dict[str, npt.NDArray[Any]]:
+        self, df: pd.DataFrame | Mapping[str, npt.ArrayLike] | None = None
+    ) -> dict[str, npt.NDArray[Any]] | pd.DataFrame:
         """
         Predict for the dates in `df`, or the training data if it's left out.
 
-        Returns numpy arrays: `ds` as `datetime64[s]`; `yhat` and `trend`; and,
-        as in Prophet, `additive_terms`, `multiplicative_terms`, each
-        seasonality, holiday and regressor, and `holidays` for all the
-        holidays. Unless `uncertainty_samples` is 0, each has `_lower` and
-        `_upper` bounds, apart from `holidays` with `mcmc_samples`.
+        Returns Prophet's forecast columns, in its order: `ds` as
+        `datetime64[s]`; `yhat` and `trend`; `cap` and `floor` if given; and
+        `additive_terms`, `multiplicative_terms`, each seasonality, holiday
+        and regressor, `holidays` for all the holidays, and
+        `extra_regressors_additive` and `extra_regressors_multiplicative` for
+        the regressors of each mode. Unless `uncertainty_samples` is 0, each
+        has `_lower` and `_upper` bounds.
+
+        The forecast is a pandas DataFrame, like Prophet's, if `df` is one,
+        or if `df` is left out and `fit` was given one. Otherwise it is a dict
+        of numpy arrays, so augurs never needs pandas itself.
         """
 
     def to_json(self, include_history: bool = True) -> str:

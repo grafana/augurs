@@ -64,10 +64,10 @@ def test_holidays_match_prophet():
     components = ["yhat", "trend", "christmas", "launch", "holidays", "additive_terms", "weekly", "yearly"]
     assert_matches(native, stan, components, atol=0.02)
     # The same columns as Prophet's.
-    assert set(native) == set(stan.columns)
+    assert list(native.columns) == list(stan.columns)
     # Each day of the window has its own effect.
     on = native["ds"] == np.datetime64("2024-12-24")
-    assert native["christmas"][on] == pytest.approx(1, abs=0.1)
+    assert native["christmas"][on].item() == pytest.approx(1, abs=0.1)
 
 
 def test_country_holidays_match_prophet():
@@ -89,7 +89,7 @@ def test_country_holidays_match_prophet():
     # years' come back.
     history = model.predict()
     on = history["ds"] == np.datetime64("2022-12-25")
-    assert history["holidays"][on] == pytest.approx(2, abs=0.1)
+    assert history["holidays"][on].item() == pytest.approx(2, abs=0.1)
 
     # And they survive serialization.
     loaded = Prophet.from_json(model.to_json())

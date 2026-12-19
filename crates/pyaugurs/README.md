@@ -106,7 +106,8 @@ Either way, `prophet.diagnostics.cross_validation` uses it too.
 `augurs.Prophet` is a Prophet model that needs neither Stan nor the `prophet`
 package. It takes the same options as `prophet.Prophet`, including
 `mcmc_samples`, and fits and predicts from the same columns, in a pandas
-DataFrame or a dict of arrays:
+DataFrame or a dict of arrays. Given a DataFrame, it forecasts in one with
+Prophet's columns; given arrays, it returns arrays and never imports pandas:
 
 ```python
 import numpy as np
@@ -120,7 +121,7 @@ df = pd.DataFrame({
 })
 m = aug.Prophet(interval_width=0.9).fit(df)
 future = pd.DataFrame({"ds": pd.date_range("2025-02-04", periods=30, freq="D")})
-forecast = pd.DataFrame(m.predict(future))  # ds, yhat, yhat_lower, yhat_upper, trend, ...
+forecast = m.predict(future)  # a DataFrame, as `future` is one: ds, trend, yhat_lower, ...
 
 # Holidays work as in Prophet: a table with optional windows and prior scales,
 # and a country's holidays from the `holidays` package.

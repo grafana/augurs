@@ -48,6 +48,10 @@ pub(super) struct FeaturePredictions {
     pub(super) holidays: HashMap<String, FeaturePrediction>,
     /// The combined contribution of all holidays, if there are any.
     pub(super) holidays_total: Option<FeaturePrediction>,
+    /// The combined contribution of the additive regressors, if there are any.
+    pub(super) extra_regressors_additive: Option<FeaturePrediction>,
+    /// The combined contribution of the multiplicative regressors, if there are any.
+    pub(super) extra_regressors_multiplicative: Option<FeaturePrediction>,
     /// Mapping from regressor name to the contribution of that regressor.
     pub(super) regressors: HashMap<String, FeaturePrediction>,
     /// Mapping from seasonality name to the contribution of that seasonality.
@@ -102,6 +106,14 @@ pub struct Predictions {
     /// The combined contribution of all holidays, Prophet's `holidays`
     /// column, if the model has any holidays.
     pub holidays_total: Option<FeaturePrediction>,
+
+    /// The combined contribution of the additive regressors, Prophet's
+    /// `extra_regressors_additive` column, if the model has any.
+    pub extra_regressors_additive: Option<FeaturePrediction>,
+
+    /// The combined contribution of the multiplicative regressors, Prophet's
+    /// `extra_regressors_multiplicative` column, if the model has any.
+    pub extra_regressors_multiplicative: Option<FeaturePrediction>,
 
     /// Mapping from seasonality name to that seasonality's contribution.
     pub seasonalities: HashMap<String, FeaturePrediction>,
@@ -284,6 +296,29 @@ impl<O> Prophet<O> {
                     modes.additive.contains(&ComponentName::Holidays),
                 )
             }),
+            extra_regressors_additive: component_columns.regressors_additive.contains(&1).then(
+                || {
+                    Self::predict_feature(
+                        &component_columns.regressors_additive,
+                        &features.data,
+                        &params.beta,
+                        y_scale,
+                        true,
+                    )
+                },
+            ),
+            extra_regressors_multiplicative: component_columns
+                .regressors_multiplicative
+                .contains(&1)
+                .then(|| {
+                    Self::predict_feature(
+                        &component_columns.regressors_multiplicative,
+                        &features.data,
+                        &params.beta,
+                        y_scale,
+                        false,
+                    )
+                }),
             seasonalities: predict_feature(
                 &component_columns.seasonalities,
                 ComponentName::Seasonality,
@@ -407,6 +442,12 @@ impl<O> Prophet<O> {
         if let Some(total) = &mut components.holidays_total {
             let additive = modes.additive.contains(&ComponentName::Holidays);
             set(&columns.all_holidays, additive, total);
+        }
+        if let Some(total) = &mut components.extra_regressors_additive {
+            set(&columns.regressors_additive, true, total);
+        }
+        if let Some(total) = &mut components.extra_regressors_multiplicative {
+            set(&columns.regressors_multiplicative, false, total);
         }
         let named = [
             (
