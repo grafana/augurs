@@ -227,8 +227,8 @@ class TestProphet:
             Prophet(**kwargs)
 
     def test_unknown_options(self):
-        with pytest.raises(TypeError, match="unexpected keyword argument 'mcmc_samples'"):
-            Prophet(mcmc_samples=100)
+        with pytest.raises(TypeError, match="unexpected keyword argument 'stan_backend'"):
+            Prophet(stan_backend="CMDSTANPY")
         with pytest.raises(TypeError, match="fit\\(\\) got an unexpected keyword argument 'iters'"):
             Prophet().fit(daily_df(), iters=10)
 

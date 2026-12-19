@@ -72,6 +72,27 @@ describe('Prophet', () => {
     expect(preds.yhat.point).toBeInstanceOf(Array);
   });
 
+  it('samples with MCMC', () => {
+    const n = 120;
+    const dailyDs = Array.from({ length: n }, (_, i) => START_TIMESTAMP + i * 86400);
+    const dailyY = dailyDs.map((_, i) => 10 + 0.05 * i + Math.sin((2 * Math.PI * i) / 7) + 0.1 * Math.cos(i * 1.7));
+    const map = new Prophet({ intervalWidth: 0.8 });
+    map.fit({ ds: dailyDs, y: dailyY });
+    const mcmc = new Prophet({ intervalWidth: 0.8, mcmcSamples: 100 });
+    mcmc.fit({ ds: dailyDs, y: dailyY });
+    const expected = map.predict().yhat.point;
+    const preds = mcmc.predict();
+    preds.yhat.point.forEach((p, i) => expect(Math.abs(p - expected[i])).toBeLessThan(0.5));
+    // Unlike the optimized model's, the seasonalities' intervals have width.
+    const weekly = preds.seasonalities.get('weekly')!.intervals!;
+    weekly.upper.forEach((u, i) => expect(u).toBeGreaterThan(weekly.lower[i]));
+  });
+
+  it("can't sample with a custom optimizer", () => {
+    const prophet = new Prophet({ optimizer, mcmcSamples: 100 });
+    expect(() => prophet.fit({ ds, y })).toThrow(/does not support MCMC/);
+  });
+
   describe('holidays', () => {
     it('can be set', () => {
       const occurrences: ProphetHolidayOccurrence[] = [

@@ -103,8 +103,9 @@ class ProphetBackend:
     Assign it to a model before fitting (`m.stan_backend = ProphetBackend()`).
     It fits like Prophet's CmdStanPy backend: Newton for fewer than 100
     points, otherwise L-BFGS, with `iter=10000`, falling back to Newton if
-    L-BFGS fails and `newton_fallback` is set. Creating one calls
-    `register_prophet_backend`. MCMC sampling isn't supported yet.
+    L-BFGS fails and `newton_fallback` is set. With `mcmc_samples`, it
+    samples with augurs' port of Stan's No-U-Turn sampler. Creating one
+    calls `register_prophet_backend`.
     """
 
     newton_fallback: bool
@@ -138,7 +139,17 @@ class ProphetBackend:
         samples: int,
         **kwargs: Any,
     ) -> dict[str, npt.NDArray[np.float64]]:
-        """Raises `NotImplementedError`: MCMC sampling isn't supported yet."""
+        """
+        Sample the model's parameters with MCMC, like the CmdStanPy backend: 4
+        chains of `samples // 2` warmup and `samples // 2` sampling
+        iterations, all starting from `stan_init`. Takes CmdStanPy's
+        `chains`, `iter_warmup`, `seed`, `adapt_delta`, `max_treedepth`,
+        `inits` and `init`, ignores its options that only affect how it runs,
+        such as `show_progress`, and raises `TypeError` for others, such as
+        `thin`. Returns `k`, `m` and `sigma_obs` with a value per draw, and
+        `delta` and `beta` with a row per draw. Logs a warning on the
+        `augurs` logger if draws diverged or hit the maximum tree depth.
+        """
 
 def register_prophet_backend() -> None:
     """
@@ -154,7 +165,7 @@ class Prophet:
     A Prophet forecasting model, fitted with augurs' native optimizer instead of Stan.
 
     Takes the keyword arguments of `prophet.Prophet`, apart from
-    `mcmc_samples` and `stan_backend`. An argument left out or `None` takes
+    `stan_backend`. An argument left out or `None` takes
     Prophet's default. `holidays` is a table like Prophet's: `holiday` and
     `ds` columns, and optionally `lower_window` and `upper_window` (both or
     neither) and `prior_scale`.
@@ -184,6 +195,7 @@ class Prophet:
         holidays_mode: Literal["additive", "multiplicative"] | None = None,
         interval_width: float | None = None,
         uncertainty_samples: int | None = None,
+        mcmc_samples: int | None = None,
         scaling: Literal["absmax", "minmax"] | None = None,
     ) -> None: ...
     def add_seasonality(
@@ -239,10 +251,24 @@ class Prophet:
         tol_param: float = 1e-8,
         history_size: int = 5,
         jacobian: bool = False,
+        chains: int = 4,
+        iter_warmup: int | None = None,
+        seed: int | None = None,
+        adapt_delta: float = 0.8,
+        max_treedepth: int = 10,
     ) -> Prophet:
         """
-        Fit the model to historical data, with the optimizer options of
-        `optimize_prophet`. Raises `RuntimeError` if the optimization fails.
+        Fit the model to historical data.
+
+        Without `mcmc_samples`, this optimizes, with the optimizer options of
+        `optimize_prophet`. With `mcmc_samples`, as in Prophet, it samples
+        with MCMC instead: `chains` chains, each of `iter_warmup` (by default
+        `mcmc_samples // 2`) warmup iterations and `mcmc_samples // 2` draws.
+        `seed` makes the draws reproducible, and raising `adapt_delta` or
+        `max_treedepth` can help if the `augurs` logger warns of divergences
+        or of draws that hit the maximum tree depth.
+
+        Raises `RuntimeError` if the optimization or sampling fails.
         """
 
     def predict(
@@ -255,7 +281,7 @@ class Prophet:
         as in Prophet, `additive_terms`, `multiplicative_terms`, each
         seasonality, holiday and regressor, and `holidays` for all the
         holidays. Unless `uncertainty_samples` is 0, each has `_lower` and
-        `_upper` bounds.
+        `_upper` bounds, apart from `holidays` with `mcmc_samples`.
         """
 
     def to_json(self, include_history: bool = True) -> str:

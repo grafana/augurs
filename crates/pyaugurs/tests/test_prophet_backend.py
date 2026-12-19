@@ -57,6 +57,25 @@ def test_by_name():
     assert type(prophet.Prophet(stan_backend="CMDSTANPY").stan_backend).__name__ == "CmdStanPyBackend"
 
 
+def test_leaves_builtin_augurs_backend_alone(monkeypatch):
+    # A prophet with its own AUGURS backend needs no registering.
+    from enum import Enum
+
+    import prophet.models
+
+    class Backends(Enum):
+        CMDSTANPY = 1
+        AUGURS = 2
+
+        @staticmethod
+        def get_backend_class(name):
+            return name
+
+    monkeypatch.setattr(prophet.models, "StanBackendEnum", Backends)
+    register_prophet_backend()
+    assert not hasattr(Backends.get_backend_class, "__augurs__")
+
+
 def test_cross_validation():
     # cross_validation refits copies of the model, which find the backend by name.
     m = augurs_prophet(uncertainty_samples=0).fit(daily_df())
@@ -120,10 +139,44 @@ def test_unknown_option():
         ProphetBackend().set_options(seed=1)
 
 
-def test_mcmc_unsupported():
-    m = augurs_prophet(mcmc_samples=10)
-    with pytest.raises(NotImplementedError, match="mcmc_samples"):
-        m.fit(daily_df())
+def test_mcmc_matches_cmdstanpy():
+    # The same posterior, up to Monte Carlo error.
+    df = daily_df()
+    future = pd.DataFrame({"ds": pd.date_range(df["ds"].iloc[0], periods=330, freq="D")})
+    stan = prophet.Prophet(mcmc_samples=300).fit(df, seed=1, show_progress=False)
+    native = augurs_prophet(mcmc_samples=300).fit(df, seed=1, show_progress=False)
+    for name in ["k", "m", "sigma_obs"]:
+        a, b = native.params[name], stan.params[name]
+        assert a.shape == b.shape == (600,)
+        assert abs(a.mean() - b.mean()) < 0.5 * b.std(), name
+        assert 0.7 < a.std() / b.std() < 1.4, name
+    for name in ["delta", "beta"]:
+        assert native.params[name].shape == stan.params[name].shape
+    y_range = df["y"].max() - df["y"].min()
+    a, b = native.predict(future), stan.predict(future)
+    for col in ["yhat", "yhat_lower", "yhat_upper", "trend_lower", "weekly_lower"]:
+        np.testing.assert_allclose(a[col], b[col], atol=0.05 * y_range, err_msg=col)
+
+
+def test_sampling_options(caplog):
+    init, data, _ = stan_inputs()
+    backend = ProphetBackend()
+    draws = backend.sampling(init, data, 100, chains=2, seed=3, show_progress=False)
+    assert draws["k"].shape == draws["sigma_obs"].shape == (100,)
+    assert draws["delta"].shape == (100, 3)
+    assert draws["beta"].shape == (100, 2)
+    # The same seed gives the same draws.
+    again = backend.sampling(init, data, 100, chains=2, seed=3)
+    np.testing.assert_array_equal(again["delta"], draws["delta"])
+    # Like Prophet, `iter_warmup` defaults to half the samples, and `iter_sampling` is set from them.
+    longer = backend.sampling(init, data, 100, chains=1, iter_warmup=200, iter_sampling=10)
+    assert longer["k"].shape == (50,)
+    with pytest.raises(TypeError, match="thin"):
+        backend.sampling(init, data, 100, thin=2)
+    # A max tree depth of 1 stops most trajectories early, which is warned of.
+    with caplog.at_level(logging.WARNING, logger="augurs"):
+        backend.sampling(init, data, 100, chains=1, max_treedepth=1)
+    assert "maximum tree depth" in caplog.text
 
 
 def test_pickle():
