@@ -19,7 +19,6 @@ EXPECTED_FAILURES = {
         "the expected RMSE comes from CmdStan's output, rounded to 6 significant figures; "
         "augurs gives the unrounded fit, the same as CmdStan with sig_figs=18"
     ),
-    "test_sampling_warm_start[AUGURS]": "ProphetBackend can't sample yet",
 }
 
 
