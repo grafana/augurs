@@ -137,6 +137,11 @@ impl<O> Prophet<O> {
         self
     }
 
+    /// The names of the custom seasonalities added to the model.
+    pub fn seasonality_names(&self) -> impl Iterator<Item = &str> {
+        self.seasonalities.keys().map(String::as_str)
+    }
+
     /// The names of the regressors added to the model, which training and
     /// prediction data must include.
     pub fn regressor_names(&self) -> impl Iterator<Item = &str> {

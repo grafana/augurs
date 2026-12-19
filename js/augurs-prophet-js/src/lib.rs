@@ -1221,7 +1221,7 @@ pub struct Options {
     /// components model, unless overridden in each individual
     /// holiday's input.
     ///
-    /// Defaults to `100.0`.
+    /// Defaults to `10.0`, as in Prophet.
     #[tsify(optional)]
     pub holidays_prior_scale: Option<f64>,
 
@@ -1457,11 +1457,36 @@ pub struct HolidayOccurrence {
     /// The end of the holiday, as a Unix timestamp in seconds.
     #[tsify(type = "TimestampSeconds")]
     pub end: TimestampSeconds,
+    /// Also include this many days before the occurrence, as a number
+    /// that is zero or negative: `-1` includes the day before.
+    ///
+    /// Each day of the window gets its own effect, as in Prophet.
+    /// Defaults to `0`.
+    #[tsify(optional)]
+    pub lower_window: Option<i32>,
+    /// Also include this many days after the occurrence, as a number that
+    /// is zero or positive: `1` includes the day after.
+    ///
+    /// Each day of the window gets its own effect, as in Prophet.
+    /// Defaults to `0`.
+    #[tsify(optional)]
+    pub upper_window: Option<i32>,
 }
 
-impl From<HolidayOccurrence> for augurs_prophet::HolidayOccurrence {
-    fn from(value: HolidayOccurrence) -> Self {
-        Self::new(value.start, value.end)
+impl TryFrom<HolidayOccurrence> for augurs_prophet::HolidayOccurrence {
+    type Error = JsError;
+
+    fn try_from(value: HolidayOccurrence) -> Result<Self, Self::Error> {
+        let lower = value.lower_window.unwrap_or(0);
+        let upper = value.upper_window.unwrap_or(0);
+        let (Ok(days_before), Ok(days_after)) =
+            (u32::try_from(-i64::from(lower)), u32::try_from(upper))
+        else {
+            return Err(JsError::new(
+                "Holiday lowerWindow must be <= 0 and upperWindow must be >= 0",
+            ));
+        };
+        Ok(Self::new(value.start, value.end).with_window(days_before, days_after))
     }
 }
 
@@ -1482,7 +1507,12 @@ impl TryFrom<Holiday> for augurs_prophet::Holiday {
     type Error = JsError;
 
     fn try_from(value: Holiday) -> Result<Self, Self::Error> {
-        let mut holiday = Self::new(value.occurrences.into_iter().map(|x| x.into()).collect());
+        let occurrences = value
+            .occurrences
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
+        let mut holiday = Self::new(occurrences);
         if let Some(prior_scale) = value.prior_scale {
             holiday = holiday.with_prior_scale(prior_scale.try_into()?);
         }

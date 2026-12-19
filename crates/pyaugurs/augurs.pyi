@@ -153,9 +153,11 @@ class Prophet:
     """
     A Prophet forecasting model, fitted with augurs' native optimizer instead of Stan.
 
-    Takes the keyword arguments of `prophet.Prophet`, apart from `holidays`,
+    Takes the keyword arguments of `prophet.Prophet`, apart from
     `mcmc_samples` and `stan_backend`. An argument left out or `None` takes
-    Prophet's default.
+    Prophet's default. `holidays` is a table like Prophet's: `holiday` and
+    `ds` columns, and optionally `lower_window` and `upper_window` (both or
+    neither) and `prior_scale`.
 
     `fit` and `predict` take a table of columns, such as a pandas DataFrame or
     a dict of arrays: `ds` holds the timestamps, as `datetime64` values without
@@ -176,6 +178,7 @@ class Prophet:
         daily_seasonality: Literal["auto"] | bool | int | None = None,
         seasonality_mode: Literal["additive", "multiplicative"] | None = None,
         seasonality_prior_scale: float | None = None,
+        holidays: Mapping[str, npt.ArrayLike] | None = None,
         holidays_prior_scale: float | None = None,
         changepoint_prior_scale: float | None = None,
         holidays_mode: Literal["additive", "multiplicative"] | None = None,
@@ -197,6 +200,18 @@ class Prophet:
         Fourier terms. With `condition_name`, it only applies where that
         boolean column is true.
         """
+
+    def add_country_holidays(self, country_name: str) -> Prophet:
+        """
+        Add the holidays of a country, such as `'US'`, from the `holidays`
+        package, which must be installed. Like Prophet, the model uses the
+        country's holidays in the years of the data it fits or predicts.
+        Raises `RuntimeError` once the model has been fitted.
+        """
+
+    @property
+    def country_holidays(self) -> str | None:
+        """The country given to `add_country_holidays`, if any."""
 
     def add_regressor(
         self,
@@ -236,9 +251,11 @@ class Prophet:
         """
         Predict for the dates in `df`, or the training data if it's left out.
 
-        Returns numpy arrays: `ds` as `datetime64[s]`, `yhat` and `trend`, and
-        `yhat_lower`, `yhat_upper`, `trend_lower` and `trend_upper` unless
-        `uncertainty_samples` is 0.
+        Returns numpy arrays: `ds` as `datetime64[s]`; `yhat` and `trend`; and,
+        as in Prophet, `additive_terms`, `multiplicative_terms`, each
+        seasonality, holiday and regressor, and `holidays` for all the
+        holidays. Unless `uncertainty_samples` is 0, each has `_lower` and
+        `_upper` bounds.
         """
 
     def to_json(self, include_history: bool = True) -> str:

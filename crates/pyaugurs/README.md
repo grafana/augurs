@@ -104,9 +104,9 @@ Either way, `prophet.diagnostics.cross_validation` uses it too.
 ### Prophet
 
 `augurs.Prophet` is a Prophet model that needs neither Stan nor the `prophet`
-package. It takes the same options as `prophet.Prophet`, apart from holidays
-(use regressors instead) and MCMC sampling, and fits and predicts from the same
-columns, in a pandas DataFrame or a dict of arrays:
+package. It takes the same options as `prophet.Prophet`, apart from MCMC
+sampling, and fits and predicts from the same columns, in a pandas DataFrame or
+a dict of arrays:
 
 ```python
 import numpy as np
@@ -121,6 +121,16 @@ df = pd.DataFrame({
 m = aug.Prophet(interval_width=0.9).fit(df)
 future = pd.DataFrame({"ds": pd.date_range("2025-02-04", periods=30, freq="D")})
 forecast = pd.DataFrame(m.predict(future))  # ds, yhat, yhat_lower, yhat_upper, trend, ...
+
+# Holidays work as in Prophet: a table with optional windows and prior scales,
+# and a country's holidays from the `holidays` package.
+holidays = pd.DataFrame({
+    "holiday": "launch",
+    "ds": pd.to_datetime(["2024-03-01", "2025-03-01"]),
+    "lower_window": -1,
+    "upper_window": 2,
+})
+m = aug.Prophet(holidays=holidays).add_country_holidays("US").fit(df)
 
 # Store a fitted model and load it later. Without its history, the JSON is a
 # few KB whatever the length of the training data.
