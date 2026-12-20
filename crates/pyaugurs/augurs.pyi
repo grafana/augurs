@@ -106,7 +106,9 @@ class ProphetBackend:
     Assign it to a model before fitting (`m.stan_backend = ProphetBackend()`).
     It fits like Prophet's CmdStanPy backend: Newton for fewer than 100
     points, otherwise L-BFGS, with `iter=10000`, falling back to Newton if
-    L-BFGS fails and `newton_fallback` is set. With `mcmc_samples`, it
+    L-BFGS fails and `newton_fallback` is set. The exception is a logistic
+    trend with at least 10,000 points, where L-BFGS keeps a longer history
+    than Stan's unless `history_size` is given. With `mcmc_samples`, it
     samples with augurs' port of Stan's No-U-Turn sampler. Creating one
     calls `register_prophet_backend`.
     """

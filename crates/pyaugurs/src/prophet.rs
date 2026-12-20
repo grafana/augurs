@@ -387,7 +387,9 @@ const CMDSTANPY_ONLY_SAMPLE_OPTIONS: [&str; 5] = [
 ///
 /// It fits like Prophet's CmdStanPy backend: Newton for fewer than 100
 /// points, otherwise L-BFGS, with `iter=10000`, falling back to Newton if
-/// L-BFGS fails and `newton_fallback` is set. Keyword arguments to
+/// L-BFGS fails and `newton_fallback` is set. The exception is a logistic
+/// trend with at least 10,000 points, where L-BFGS keeps a longer history
+/// than Stan's unless `history_size` is given. Keyword arguments to
 /// `Prophet.fit` are those of `optimize_prophet`, plus `init` (custom
 /// initial values, used where they're valid) and `inits` (initial values
 /// used as given). CmdStanPy's options that don't change the estimate,

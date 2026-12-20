@@ -78,7 +78,10 @@ dist_matrix = dtw.distance_matrix([a, b])
 `augurs.ProphetBackend` is a Stan backend for the
 [`prophet`](https://pypi.org/project/prophet/) package that finds the same point
 estimates as its Stan optimizer, much faster, and with `mcmc_samples`, the same
-posterior as its Stan sampler. Assign it to a model before fitting:
+posterior as its Stan sampler. For a logistic trend with at least 10,000
+points it keeps a longer L-BFGS history than Stan, so it usually ends closer to
+the optimum; pass `history_size=5` to `fit` to match Stan. Assign it to a model
+before fitting:
 
 ```python
 from prophet import Prophet
