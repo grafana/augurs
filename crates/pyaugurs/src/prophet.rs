@@ -52,6 +52,13 @@ use augurs_prophet::{
 ///                      with at least 10,000 points, where it is 40: 5 is too
 ///                      few there for L-BFGS to converge in a reasonable
 ///                      number of iterations.
+/// :param split_delta: whether L-BFGS optimizes the changepoints' rate
+///                     adjustments `delta` as `u**2 - v**2`, which removes
+///                     the kink in their prior at 0 without changing the
+///                     optimum. The default is `True` for a logistic trend
+///                     with at least 10,000 points, where splitting speeds
+///                     L-BFGS up and keeps it from occasionally stopping far
+///                     short of the optimum, and `False` otherwise.
 /// :param jacobian: whether to include the Jacobian adjustment for the
 ///                  log-transformed `sigma_obs`, which finds the MAP rather
 ///                  than the MLE. The default is `False`, as in Python Prophet.
@@ -296,6 +303,7 @@ fn optimize_opts(func: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Opt
             "tol_rel_grad" => opts.tol_rel_grad = Some(value.extract()?),
             "tol_param" => opts.tol_param = Some(value.extract()?),
             "history_size" => opts.history_size = Some(value.extract()?),
+            "split_delta" => opts.split_delta = Some(value.extract()?),
             "jacobian" => opts.jacobian = Some(value.extract()?),
             _ => {
                 return Err(PyTypeError::new_err(format!(
@@ -389,7 +397,8 @@ const CMDSTANPY_ONLY_SAMPLE_OPTIONS: [&str; 5] = [
 /// points, otherwise L-BFGS, with `iter=10000`, falling back to Newton if
 /// L-BFGS fails and `newton_fallback` is set. The exception is a logistic
 /// trend with at least 10,000 points, where L-BFGS keeps a longer history
-/// than Stan's unless `history_size` is given. Keyword arguments to
+/// than Stan's and splits the changepoints' rate adjustments, unless
+/// `history_size` and `split_delta` say otherwise. Keyword arguments to
 /// `Prophet.fit` are those of `optimize_prophet`, plus `init` (custom
 /// initial values, used where they're valid) and `inits` (initial values
 /// used as given). CmdStanPy's options that don't change the estimate,

@@ -381,6 +381,16 @@ pub struct OptimizeOptions {
     /// converge in a reasonable number of iterations.
     #[tsify(optional)]
     pub history_size: Option<u32>,
+    /// Whether L-BFGS optimizes the changepoints' rate adjustments `delta`
+    /// as `u² - v²` rather than directly, as Stan does. Their Laplace prior's
+    /// `|delta|` then becomes `u² + v²`, which is smooth where `|delta|` has
+    /// a kink at 0, and the optimum is the same. Only the built-in optimizer
+    /// uses this. It defaults to `true` for a logistic trend with at least
+    /// 10,000 points, where splitting speeds L-BFGS up and keeps it from
+    /// occasionally stopping far short of the optimum, and to `false`
+    /// otherwise.
+    #[tsify(optional)]
+    pub split_delta: Option<bool>,
     /// Total number of iterations.
     #[tsify(optional)]
     pub iter: Option<u32>,
@@ -406,6 +416,7 @@ impl From<&augurs_prophet::optimizer::OptimizeOpts> for OptimizeOptions {
             tol_rel_grad: opts.tol_rel_grad,
             tol_param: opts.tol_param,
             history_size: opts.history_size,
+            split_delta: opts.split_delta,
             iter: opts.iter,
             jacobian: opts.jacobian,
             refresh: opts.refresh,
@@ -426,6 +437,7 @@ impl From<OptimizeOptions> for augurs_prophet::optimizer::OptimizeOpts {
         o.tol_rel_grad = opts.tol_rel_grad;
         o.tol_param = opts.tol_param;
         o.history_size = opts.history_size;
+        o.split_delta = opts.split_delta;
         o.iter = opts.iter;
         o.jacobian = opts.jacobian;
         o.refresh = opts.refresh;

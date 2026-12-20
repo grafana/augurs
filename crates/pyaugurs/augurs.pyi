@@ -88,6 +88,7 @@ def optimize_prophet(
     tol_rel_grad: float = 1e7,
     tol_param: float = 1e-8,
     history_size: int | None = None,
+    split_delta: bool | None = None,
     jacobian: bool = False,
 ) -> dict[str, Any]:
     """
@@ -108,7 +109,8 @@ class ProphetBackend:
     points, otherwise L-BFGS, with `iter=10000`, falling back to Newton if
     L-BFGS fails and `newton_fallback` is set. The exception is a logistic
     trend with at least 10,000 points, where L-BFGS keeps a longer history
-    than Stan's unless `history_size` is given. With `mcmc_samples`, it
+    than Stan's and splits the changepoints' rate adjustments, unless
+    `history_size` and `split_delta` say otherwise. With `mcmc_samples`, it
     samples with augurs' port of Stan's No-U-Turn sampler. Creating one
     calls `register_prophet_backend`.
     """
@@ -263,6 +265,7 @@ class Prophet:
         tol_rel_grad: float = 1e7,
         tol_param: float = 1e-8,
         history_size: int | None = None,
+        split_delta: bool | None = None,
         jacobian: bool = False,
         chains: int = 4,
         iter_warmup: int | None = None,

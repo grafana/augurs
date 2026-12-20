@@ -218,6 +218,15 @@ pub struct OptimizeOpts {
     /// instead for a logistic trend with at least 10,000 points, where 5 is
     /// too few for L-BFGS to converge in a reasonable number of iterations.
     pub history_size: Option<u32>,
+    /// Whether L-BFGS optimizes the changepoints' rate adjustments `delta`
+    /// as `u² - v²` rather than directly, as Stan does. Their Laplace prior's
+    /// `|delta|` then becomes `u² + v²`, which is smooth where `|delta|` has
+    /// a kink at 0, and the optimum is the same. Only
+    /// [`NativeOptimizer`](crate::NativeOptimizer) uses this. It defaults to
+    /// `true` for a logistic trend with at least 10,000 points, where
+    /// splitting speeds L-BFGS up and keeps it from occasionally stopping far
+    /// short of the optimum, and to `false` otherwise.
+    pub split_delta: Option<bool>,
     /// Total number of iterations.
     pub iter: Option<u32>,
     /// When `true`, use the Jacobian matrix to approximate the Hessian.
@@ -270,6 +279,7 @@ setters!(OptimizeOpts {
     with_tol_rel_grad(tol_rel_grad: f64),
     with_tol_param(tol_param: f64),
     with_history_size(history_size: u32),
+    with_split_delta(split_delta: bool),
     with_iter(iter: u32),
     with_jacobian(jacobian: bool),
     with_refresh(refresh: u32),

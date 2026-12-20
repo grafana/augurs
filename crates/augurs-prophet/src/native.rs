@@ -37,15 +37,16 @@ use crate::{
 /// The L-BFGS (the default) and Newton algorithms are implemented, ported
 /// from Stan. If BFGS is requested a warning is logged and L-BFGS is used.
 /// The defaults are Stan's, except that for a logistic trend with at least
-/// 10,000 points L-BFGS keeps a longer history: see
-/// [`OptimizeOpts::history_size`].
+/// 10,000 points L-BFGS keeps a longer history and optimizes the
+/// changepoints' rate adjustments in a form without the kink in their prior:
+/// see [`OptimizeOpts::history_size`] and [`OptimizeOpts::split_delta`].
 ///
 /// Results match Stan's closely but not exactly. L-BFGS amplifies rounding
 /// differences on Prophet's objective, whose Laplace prior on the changepoints
 /// is not smooth, so even different builds of Stan disagree slightly about
 /// the optimum. Predictions typically differ by well under 1% of the range
-/// of the data. With the longer history, fits of long logistic trends usually
-/// end closer to the optimum than Stan's.
+/// of the data. Fits of long logistic trends usually end closer to the
+/// optimum than Stan's, and avoid its rare stops far short of it.
 ///
 /// # Example
 ///
@@ -99,9 +100,12 @@ impl Optimizer for NativeOptimizer {
         let x0 = initial_point(init, &model.inputs)?;
 
         let settings = Settings::for_data(opts, data);
+        let split = Split::new(&model.inputs);
         let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
         let x = if opts.algorithm == Some(Algorithm::Newton) {
             newton(&mut func, x0, settings.max_iter)?
+        } else if settings.split_delta {
+            split.minimize(&mut func, &x0, &settings)?
         } else {
             minimize(&mut func, x0, &settings)?
         };
@@ -1749,6 +1753,9 @@ const MIN_ZOOM_RANGE: f64 = 1e-16;
 /// Stan-based optimizers in this crate.
 struct Settings {
     history_size: usize,
+    /// Whether to optimize the changepoints' rate adjustments as [`Split`]
+    /// does. Only `NativeOptimizer::optimize` reads this.
+    split_delta: bool,
     init_alpha: f64,
     tol_obj: f64,
     tol_rel_obj: f64,
@@ -1762,6 +1769,7 @@ impl Settings {
     fn new(opts: &OptimizeOpts) -> Self {
         Self {
             history_size: opts.history_size.unwrap_or(5) as usize,
+            split_delta: opts.split_delta.unwrap_or(false),
             init_alpha: opts.init_alpha.unwrap_or(1e-3),
             tol_obj: opts.tol_obj.unwrap_or(1e-12),
             tol_rel_obj: opts.tol_rel_obj.unwrap_or(1e4),
@@ -1772,30 +1780,143 @@ impl Settings {
         }
     }
 
-    /// The settings for fitting `data`: as [`Settings::new`], except that
-    /// unless `opts` sets the L-BFGS history, a logistic trend with at least
-    /// 10,000 points keeps 40 updates rather than Stan's 5.
+    /// The settings for fitting `data`: as [`Settings::new`], except that for
+    /// a logistic trend with at least 10,000 points, L-BFGS keeps 40 updates
+    /// rather than Stan's 5 and splits the changepoints' rate adjustments as
+    /// [`Split`] does, unless `opts` says otherwise.
     ///
     /// Such fits are badly conditioned: the curvature along the seasonality
     /// coefficients and the trend's offset grows with the number of points,
     /// while some combinations of the changepoint rates are nearly flat. Five
     /// updates cannot capture that, so L-BFGS crawls, often until the
     /// iteration limit, well short of the optimum. With 40 it takes about a
-    /// fifth of the evaluations and gets closer.
+    /// fifth of the evaluations and gets closer. Splitting the rate
+    /// adjustments saves more evaluations still, and rescues the rare fits
+    /// that stop at the kink in their prior far short of the optimum.
     ///
-    /// Elsewhere the longer history doesn't pay. The other trends evaluate
-    /// quickly, as do shorter series, so its bookkeeping costs more than the
-    /// iterations it saves, and on short histories the closer optimum tends
-    /// to forecast worse.
+    /// Elsewhere neither pays. The other trends evaluate quickly, as do
+    /// shorter series, so the longer history's bookkeeping costs more than
+    /// the iterations it saves, and on short histories the closer optimum
+    /// that either finds tends to forecast worse.
     fn for_data(opts: &OptimizeOpts, data: &Data) -> Self {
         let mut settings = Self::new(opts);
-        if opts.history_size.is_none()
-            && data.trend_indicator == TrendIndicator::Logistic
-            && data.T >= 10_000
-        {
-            settings.history_size = 40;
+        if data.trend_indicator == TrendIndicator::Logistic && data.T >= 10_000 {
+            settings.history_size = opts.history_size.map_or(40, |h| h as usize);
+            settings.split_delta = opts.split_delta.unwrap_or(true);
         }
         settings
+    }
+}
+
+/// Where a changepoint's rate adjustment starts at 0, the value both of
+/// [`Split`]'s parameters for it start at, rather than 0 itself, where their
+/// gradient is 0, so L-BFGS would never move them.
+const SPLIT_START: f64 = 0.1;
+
+/// The changepoints' rate adjustments `delta` as `u² - v²`, with the term
+/// `|delta| / tau` of their Laplace prior in the objective replaced by
+/// `(u² + v²) / tau`.
+///
+/// That term has a kink at 0, where many of the adjustments sit at the
+/// optimum. L-BFGS assumes a smooth objective, so it estimates the curvature
+/// poorly near the kink, and on long logistic fits it sometimes stops, on its
+/// test of the relative gradient, far short of the optimum, as Stan's does.
+/// The replacement is smooth, with the same optimum: for a given `delta`,
+/// `u² + v²` is smallest, at `|delta|`, where one of `u` and `v` is 0.
+///
+/// It wraps an objective with parameters `[k, m, delta[0..s], ..]`, and has
+/// parameters `[k, m, u[0..s], v[0..s], ..]`.
+struct Split {
+    /// The number of changepoints.
+    s: usize,
+    /// `1 / tau`.
+    inv_tau: f64,
+}
+
+impl Split {
+    fn new(inputs: &Inputs<'_>) -> Self {
+        Self {
+            s: inputs.n_changepoints,
+            inv_tau: inputs.inv_tau,
+        }
+    }
+
+    /// Minimize `func`, an objective of the original parameters, with L-BFGS
+    /// over the split ones, from `x0`. Returns the original parameters.
+    fn minimize<F>(&self, func: &mut F, x0: &[f64], settings: &Settings) -> Result<Vec<f64>, Error>
+    where
+        F: FnMut(&[f64], &mut [f64]) -> Option<f64>,
+    {
+        let (mut x, mut g) = (Vec::new(), Vec::new());
+        let mut split = |xs: &[f64], gs: &mut [f64]| self.eval(func, xs, gs, &mut x, &mut g);
+        let xs = minimize(&mut split, self.lift(x0, SPLIT_START), settings)?;
+        self.lower_into(&xs, &mut x);
+        Ok(x)
+    }
+
+    /// The split parameters at the original ones, `x`, with `u` and `v` both
+    /// `c` where `delta` is 0.
+    fn lift(&self, x: &[f64], c: f64) -> Vec<f64> {
+        let (head, rest) = x.split_at(DELTA);
+        let (delta, tail) = rest.split_at(self.s);
+        let mut xs = Vec::with_capacity(x.len() + self.s);
+        xs.extend_from_slice(head);
+        xs.extend(
+            delta
+                .iter()
+                .map(|&d| if d >= 0.0 { (d + c * c).sqrt() } else { c }),
+        );
+        xs.extend(
+            delta
+                .iter()
+                .map(|&d| if d >= 0.0 { c } else { (c * c - d).sqrt() }),
+        );
+        xs.extend_from_slice(tail);
+        xs
+    }
+
+    /// Write the original parameters at the split ones, `xs`, into `x`.
+    fn lower_into(&self, xs: &[f64], x: &mut Vec<f64>) {
+        let (head, rest) = xs.split_at(DELTA);
+        let (u, rest) = rest.split_at(self.s);
+        let (v, tail) = rest.split_at(self.s);
+        x.clear();
+        x.extend_from_slice(head);
+        x.extend(u.iter().zip(v).map(|(u, v)| u * u - v * v));
+        x.extend_from_slice(tail);
+    }
+
+    /// The split objective at `xs`, from `func`, the objective of the
+    /// original parameters, writing its gradient into `gs`. `x` and `g` are
+    /// scratch space.
+    fn eval<F>(
+        &self,
+        func: &mut F,
+        xs: &[f64],
+        gs: &mut [f64],
+        x: &mut Vec<f64>,
+        g: &mut Vec<f64>,
+    ) -> Option<f64>
+    where
+        F: FnMut(&[f64], &mut [f64]) -> Option<f64>,
+    {
+        self.lower_into(xs, x);
+        g.clear();
+        g.resize(x.len(), 0.0);
+        let mut f = func(x, g)?;
+        let s = self.s;
+        let (u, v) = xs[DELTA..DELTA + 2 * s].split_at(s);
+        gs[..DELTA].copy_from_slice(&g[..DELTA]);
+        for j in 0..s {
+            let d = x[DELTA + j];
+            f += (u[j] * u[j] + v[j] * v[j] - d.abs()) * self.inv_tau;
+            // The derivative with respect to `delta` without the prior's term.
+            let smooth = g[DELTA + j] - sign(d) * self.inv_tau;
+            gs[DELTA + j] = 2.0 * u[j] * (smooth + self.inv_tau);
+            gs[DELTA + s + j] = 2.0 * v[j] * (self.inv_tau - smooth);
+        }
+        gs[DELTA + 2 * s..].copy_from_slice(&g[DELTA + s..]);
+        f.is_finite().then_some(f)
     }
 }
 
@@ -2299,17 +2420,36 @@ mod test {
         }
     }
 
+    /// Logistic fits with at least 10,000 points keep a longer history and
+    /// split `delta`, unless the options say otherwise.
     #[test]
-    fn long_logistic_fits_keep_a_longer_history() {
-        let history = |trend, n, opts: &OptimizeOpts| {
-            Settings::for_data(opts, &data_with_len(trend, false, n)).history_size
+    fn long_logistic_fit_settings() {
+        let settings = |trend, n, opts: &OptimizeOpts| {
+            let settings = Settings::for_data(opts, &data_with_len(trend, false, n));
+            (settings.history_size, settings.split_delta)
         };
         let defaults = OptimizeOpts::default();
-        assert_eq!(history(TrendIndicator::Logistic, 10_000, &defaults), 40);
-        assert_eq!(history(TrendIndicator::Logistic, 9_999, &defaults), 5);
-        assert_eq!(history(TrendIndicator::Linear, 10_000, &defaults), 5);
-        let explicit = OptimizeOpts::default().with_history_size(7);
-        assert_eq!(history(TrendIndicator::Logistic, 10_000, &explicit), 7);
+        assert_eq!(
+            settings(TrendIndicator::Logistic, 10_000, &defaults),
+            (40, true)
+        );
+        assert_eq!(
+            settings(TrendIndicator::Logistic, 9_999, &defaults),
+            (5, false)
+        );
+        assert_eq!(
+            settings(TrendIndicator::Linear, 10_000, &defaults),
+            (5, false)
+        );
+        let explicit = OptimizeOpts::default()
+            .with_history_size(7)
+            .with_split_delta(false);
+        assert_eq!(
+            settings(TrendIndicator::Logistic, 10_000, &explicit),
+            (7, false)
+        );
+        let split = OptimizeOpts::default().with_split_delta(true);
+        assert_eq!(settings(TrendIndicator::Linear, 60, &split), (5, true));
     }
 
     /// `[k, m, delta[0..3], beta[0..4], log(sigma_obs)]`, keeping deltas away
@@ -2832,6 +2972,74 @@ mod test {
                      L-BFGS reached {f_lbfgs} but Newton {f_newton}"
                 );
             }
+        }
+    }
+
+    /// The split objective is the original one where one of each `u` and
+    /// `v` is 0, and its gradient is right everywhere.
+    #[test]
+    fn split_matches_original() {
+        let data = data(TrendIndicator::Logistic, false);
+        let mut model = Model::new(&data, false).unwrap();
+        let split = Split::new(&model.inputs);
+        let s = split.s;
+        let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
+        let (mut x, mut g) = (Vec::new(), Vec::new());
+        let n = X.len() + s;
+        let mut grad = vec![0.0; n];
+        let xs = split.lift(&X, 0.0);
+        let f = split
+            .eval(&mut func, &xs, &mut grad, &mut x, &mut g)
+            .unwrap();
+        let mut orig = vec![0.0; X.len()];
+        assert_approx_eq!(f, func(&X, &mut orig).unwrap(), 1e-9);
+        split.lower_into(&xs, &mut x);
+        assert!(x.iter().zip(X).all(|(a, b)| (a - b).abs() < 1e-12), "{x:?}");
+
+        let xs = split.lift(&X, 0.3);
+        split
+            .eval(&mut func, &xs, &mut grad, &mut x, &mut g)
+            .unwrap();
+        let mut scratch = vec![0.0; n];
+        for i in 0..n {
+            let h = 1e-6;
+            let (mut lo, mut hi) = (xs.clone(), xs.clone());
+            lo[i] -= h;
+            hi[i] += h;
+            let mut eval = |p: &[f64]| {
+                split
+                    .eval(&mut func, p, &mut scratch, &mut x, &mut g)
+                    .unwrap()
+            };
+            let fd = (eval(&hi) - eval(&lo)) / (2.0 * h);
+            assert!(
+                (fd - grad[i]).abs() <= 1e-5 * fd.abs().max(1.0),
+                "param {i}: analytic {} vs numeric {fd}",
+                grad[i]
+            );
+        }
+    }
+
+    /// L-BFGS over the split parameters should reach an optimum about as good
+    /// as L-BFGS over the original ones.
+    #[test]
+    fn split_minimize_matches_lbfgs() {
+        for trend in [TrendIndicator::Logistic, TrendIndicator::Linear] {
+            let data = data(trend, false);
+            let mut model = Model::new(&data, false).unwrap();
+            let split = Split::new(&model.inputs);
+            let mut f = |x: &[f64], g: &mut [f64]| model.eval(x, g);
+            let mut x0 = vec![0.0; X.len()];
+            x0[0] = 0.5;
+            let settings = Settings::new(&Default::default());
+            let x_lbfgs = minimize(&mut f, x0.clone(), &settings).unwrap();
+            let x_split = split.minimize(&mut f, &x0, &settings).unwrap();
+            let mut g = vec![0.0; X.len()];
+            let (f_lbfgs, f_split) = (f(&x_lbfgs, &mut g).unwrap(), f(&x_split, &mut g).unwrap());
+            assert!(
+                f_split <= f_lbfgs + 1e-4 * f_lbfgs.abs(),
+                "{trend:?}: L-BFGS reached {f_lbfgs} but split {f_split}"
+            );
         }
     }
 
