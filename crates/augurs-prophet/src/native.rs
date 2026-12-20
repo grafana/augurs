@@ -1916,7 +1916,7 @@ impl Split {
             gs[DELTA + s + j] = 2.0 * v[j] * (self.inv_tau - smooth);
         }
         gs[DELTA + 2 * s..].copy_from_slice(&g[DELTA + s..]);
-        f.is_finite().then_some(f)
+        (f.is_finite() && gs.iter().all(|g| g.is_finite())).then_some(f)
     }
 }
 
