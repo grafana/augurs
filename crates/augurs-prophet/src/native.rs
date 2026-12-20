@@ -36,12 +36,16 @@ use crate::{
 ///
 /// The L-BFGS (the default) and Newton algorithms are implemented, ported
 /// from Stan. If BFGS is requested a warning is logged and L-BFGS is used.
+/// The defaults are Stan's, except that for a logistic trend with at least
+/// 10,000 points L-BFGS keeps a longer history: see
+/// [`OptimizeOpts::history_size`].
 ///
 /// Results match Stan's closely but not exactly. L-BFGS amplifies rounding
 /// differences on Prophet's objective, whose Laplace prior on the changepoints
 /// is not smooth, so even different builds of Stan disagree slightly about
 /// the optimum. Predictions typically differ by well under 1% of the range
-/// of the data.
+/// of the data. With the longer history, fits of long logistic trends usually
+/// end closer to the optimum than Stan's.
 ///
 /// # Example
 ///
@@ -94,7 +98,7 @@ impl Optimizer for NativeOptimizer {
         let mut model = Model::new(data, opts.jacobian.unwrap_or(false))?;
         let x0 = initial_point(init, &model.inputs)?;
 
-        let settings = Settings::new(opts);
+        let settings = Settings::for_data(opts, data);
         let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
         let x = if opts.algorithm == Some(Algorithm::Newton) {
             newton(&mut func, x0, settings.max_iter)?
@@ -1767,6 +1771,32 @@ impl Settings {
             max_iter: opts.iter.unwrap_or(2000) as usize,
         }
     }
+
+    /// The settings for fitting `data`: as [`Settings::new`], except that
+    /// unless `opts` sets the L-BFGS history, a logistic trend with at least
+    /// 10,000 points keeps 40 updates rather than Stan's 5.
+    ///
+    /// Such fits are badly conditioned: the curvature along the seasonality
+    /// coefficients and the trend's offset grows with the number of points,
+    /// while some combinations of the changepoint rates are nearly flat. Five
+    /// updates cannot capture that, so L-BFGS crawls, often until the
+    /// iteration limit, well short of the optimum. With 40 it takes about a
+    /// fifth of the evaluations and gets closer.
+    ///
+    /// Elsewhere the longer history doesn't pay. The other trends evaluate
+    /// quickly, as do shorter series, so its bookkeeping costs more than the
+    /// iterations it saves, and on short histories the closer optimum tends
+    /// to forecast worse.
+    fn for_data(opts: &OptimizeOpts, data: &Data) -> Self {
+        let mut settings = Self::new(opts);
+        if opts.history_size.is_none()
+            && data.trend_indicator == TrendIndicator::Logistic
+            && data.T >= 10_000
+        {
+            settings.history_size = 40;
+        }
+        settings
+    }
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -2267,6 +2297,19 @@ mod test {
             sigmas: vec![pf(10.0), pf(1.0), pf(0.5), pf(3.0)],
             tau: pf(0.05),
         }
+    }
+
+    #[test]
+    fn long_logistic_fits_keep_a_longer_history() {
+        let history = |trend, n, opts: &OptimizeOpts| {
+            Settings::for_data(opts, &data_with_len(trend, false, n)).history_size
+        };
+        let defaults = OptimizeOpts::default();
+        assert_eq!(history(TrendIndicator::Logistic, 10_000, &defaults), 40);
+        assert_eq!(history(TrendIndicator::Logistic, 9_999, &defaults), 5);
+        assert_eq!(history(TrendIndicator::Linear, 10_000, &defaults), 5);
+        let explicit = OptimizeOpts::default().with_history_size(7);
+        assert_eq!(history(TrendIndicator::Logistic, 10_000, &explicit), 7);
     }
 
     /// `[k, m, delta[0..3], beta[0..4], log(sigma_obs)]`, keeping deltas away

@@ -87,7 +87,7 @@ def optimize_prophet(
     tol_grad: float = 1e-8,
     tol_rel_grad: float = 1e7,
     tol_param: float = 1e-8,
-    history_size: int = 5,
+    history_size: int | None = None,
     jacobian: bool = False,
 ) -> dict[str, Any]:
     """
@@ -260,7 +260,7 @@ class Prophet:
         tol_grad: float = 1e-8,
         tol_rel_grad: float = 1e7,
         tol_param: float = 1e-8,
-        history_size: int = 5,
+        history_size: int | None = None,
         jacobian: bool = False,
         chains: int = 4,
         iter_warmup: int | None = None,

@@ -375,9 +375,10 @@ pub struct OptimizeOptions {
     /// Convergence tolerance on changes in parameter value.
     #[tsify(optional)]
     pub tol_param: Option<f64>,
-    /// Size of the history for LBFGS Hessian approximation. The value should
-    /// be less than the dimensionality of the parameter space. 5-10 usually
-    /// sufficient.
+    /// Size of the history for the L-BFGS Hessian approximation. Stan's
+    /// default is 5. The built-in optimizer uses 40 instead for a logistic
+    /// trend with at least 10,000 points, where 5 is too few for L-BFGS to
+    /// converge in a reasonable number of iterations.
     #[tsify(optional)]
     pub history_size: Option<u32>,
     /// Total number of iterations.

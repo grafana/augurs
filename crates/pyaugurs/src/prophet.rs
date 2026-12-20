@@ -48,7 +48,10 @@ use augurs_prophet::{
 ///                      The default is 1e7.
 /// :param tol_param: convergence tolerance on changes in the parameters. The default is 1e-8.
 /// :param history_size: the number of updates used to approximate the Hessian.
-///                      The default is 5.
+///                      The default is Stan's, 5, except for a logistic trend
+///                      with at least 10,000 points, where it is 40: 5 is too
+///                      few there for L-BFGS to converge in a reasonable
+///                      number of iterations.
 /// :param jacobian: whether to include the Jacobian adjustment for the
 ///                  log-transformed `sigma_obs`, which finds the MAP rather
 ///                  than the MLE. The default is `False`, as in Python Prophet.
