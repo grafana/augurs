@@ -498,10 +498,11 @@ impl Whitening {
 /// linear and flat trends, for less work per step, but not for a logistic
 /// trend, whose curvature at the mode doesn't describe its posterior well.
 ///
-/// With `W = Sigma^(1/2)` and the eigendecomposition `W X'X W = V Lambda V'`,
-/// `H = W^-1 V (I + Lambda / sigma^2) V' W^-1`, so with `B = W V`, `beta_hat =
-/// B (Lambda + sigma^2)^-1 B' X' (y - trend)` and
-/// `det(H) = det(Sigma)^-1 prod(1 + lambda / sigma^2)`, for any `sigma`.
+/// With `W = Sigma^(1/2)` and the singular value decomposition `X W = U S V'`,
+/// `W X'X W = V Lambda V'` with `Lambda = S^2`, and `H = W^-1 V (I + Lambda /
+/// sigma^2) V' W^-1`, so with `B = W V`, `beta_hat = B (Lambda + sigma^2)^-1
+/// B' X' (y - trend)` and `det(H) = det(Sigma)^-1 prod(1 + lambda / sigma^2)`,
+/// for any `sigma`.
 #[derive(Debug, Clone)]
 struct Collapsed<'a> {
     inputs: Inputs<'a>,
@@ -509,7 +510,7 @@ struct Collapsed<'a> {
     additive: Vec<(usize, Vec<f64>)>,
     /// `B = W V`, column-major, with a row for each of `additive`.
     b: Vec<f64>,
-    /// The eigenvalues of `W X'X W`.
+    /// The eigenvalues of `W X'X W`: the squares of `X W`'s singular values.
     lambda: Vec<f64>,
     /// Scratch space: the residuals `y - trend`, then `y - trend - X beta_hat`.
     resid: Vec<f64>,
@@ -534,34 +535,36 @@ impl<'a> Collapsed<'a> {
             // There's no `beta` to integrate out.
             return None;
         }
+        let q = additive.len();
         let w: Vec<f64> = additive
             .iter()
             .map(|(k, _)| inputs.beta_precision[*k].sqrt().recip())
             .collect();
-        let q = additive.len();
-        let mut wxxw = nalgebra::DMatrix::zeros(q, q);
-        for i in 0..q {
-            for j in 0..=i {
-                let v = w[i] * w[j] * dot_lanes(&additive[i].1, &additive[j].1);
-                wxxw[(i, j)] = v;
-                wxxw[(j, i)] = v;
+        let n = inputs.y.len();
+        // `X W`, with rows of zeros below if it has fewer rows than columns,
+        // so that its `R` is square.
+        let mut xw = nalgebra::DMatrix::zeros(n.max(q), q);
+        for (j, ((_, column), w)) in additive.iter().zip(&w).enumerate() {
+            for (i, x) in column.iter().enumerate() {
+                xw[(i, j)] = x * w;
             }
         }
-        // The eigendecomposition doesn't end on a matrix that isn't finite,
-        // so leave that to the joint density, which reports it.
-        if !wxxw.iter().all(|v| v.is_finite()) {
+        // The SVD doesn't end on a matrix that isn't finite, so leave that to
+        // the joint density, which reports it.
+        if !xw.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let eigen = nalgebra::SymmetricEigen::new(wxxw);
-        let n = inputs.y.len();
+        // `X W` and its `R` have the same singular values and right singular
+        // vectors. Forming `W X'X W` instead would square its condition
+        // number, and could round away directions that the data identify.
+        let svd = nalgebra::SVD::new_unordered(xw.qr().r(), false, true);
+        let v_t = svd.v_t.expect("V is computed");
         Some(Self {
             inputs: inputs.clone(),
             b: (0..q * q)
-                .map(|ji| w[ji % q] * eigen.eigenvectors[(ji % q, ji / q)])
+                .map(|ji| w[ji % q] * v_t[(ji / q, ji % q)])
                 .collect(),
-            // Rounding can leave the eigenvalues of a singular matrix slightly
-            // negative.
-            lambda: eigen.eigenvalues.iter().map(|l| l.max(0.0)).collect(),
+            lambda: svd.singular_values.iter().map(|s| s * s).collect(),
             additive,
             resid: vec![0.0; n],
             dtrend: vec![0.0; n],
@@ -2770,6 +2773,41 @@ mod test {
             let mean = k.iter().sum::<f64>() / 100.0;
             assert!((mean - 6.0).abs() < 0.5, "chain {chain}'s mean k is {mean}");
         }
+    }
+
+    /// `X W` is decomposed without forming `W X'X W`, whose entries here all
+    /// round to `2^57`, as for two equal columns. The data identify the
+    /// difference of the coefficients, though: given `sigma_obs = 1 / 16`, the
+    /// conditional variance of `(beta_1 - beta_2) / sqrt(2)` is `1 / 257`
+    /// rather than its prior's 1.
+    #[test]
+    fn collapsed_resolves_poorly_conditioned_designs() {
+        let big = 2.0_f64.powi(28);
+        let data = Data {
+            T: 2,
+            y: vec![0.5; 2],
+            t: vec![0.0, 1.0],
+            cap: vec![1.0; 2],
+            S: 1,
+            t_change: vec![0.5],
+            trend_indicator: TrendIndicator::Logistic,
+            K: 2,
+            s_a: vec![1; 2],
+            s_m: vec![0; 2],
+            X: vec![big, big + 1.0, big, big - 1.0],
+            sigmas: vec![pf(1.0); 2],
+            tau: pf(0.05),
+        };
+        let collapsed = Collapsed::new(&data, &Model::new(&data, true).unwrap()).unwrap();
+        // `u' B diag(sigma^2 / (lambda + sigma^2)) B' u`.
+        let sigma2 = 1.0 / 256.0;
+        let variance: f64 = (0..2)
+            .map(|j| {
+                let ub = (collapsed.b[2 * j] - collapsed.b[2 * j + 1]) / 2.0_f64.sqrt();
+                ub * ub * sigma2 / (collapsed.lambda[j] + sigma2)
+            })
+            .sum();
+        assert!((variance * 257.0 - 1.0).abs() < 1e-6, "{variance}");
     }
 
     #[test]
