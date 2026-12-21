@@ -14,7 +14,11 @@ use pyo3::{
 };
 use serde::{Deserialize, Serialize};
 
-use std::{collections::HashMap, ffi::CStr, num::NonZeroU32};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::CStr,
+    num::NonZeroU32,
+};
 
 use augurs_prophet::{
     optimizer::{Data, InitialParams, OptimizeOpts, OptimizedParams, SampleOpts, Samples},
@@ -888,8 +892,10 @@ impl Prophet {
                 "Country holidays must be added prior to model fitting.",
             ));
         }
-        // Check the country exists.
-        country_holiday_rows(slf.py(), &country_name, &[])?;
+        // As in Prophet, which also checks that the country exists.
+        for name in country_holiday_names(slf.py(), &country_name)? {
+            slf.validate_name(&name, Component::Holiday)?;
+        }
         slf.country_holidays = Some(country_name);
         Ok(slf)
     }
@@ -1382,6 +1388,15 @@ impl Prophet {
     /// since `predict` returns each component in a column of that name.
     fn validate_name(&self, name: &str, component: Component) -> PyResult<()> {
         validate_reserved(name)?;
+        if let Some(country) = self.country_holidays.as_deref() {
+            if component != Component::Holiday
+                && Python::attach(|py| country_holiday_names(py, country))?.contains(name)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "Name '{name}' is a holiday name in {country}."
+                )));
+            }
+        }
         let used_for = if component != Component::Holiday
             && self.holiday_rows.iter().any(|row| row.holiday == name)
         {
@@ -1664,36 +1679,57 @@ const COUNTRY_HOLIDAYS: &CStr = cr#"
 import numpy as np
 
 
-def country_holidays(country, ds):
+def holidays_in(country, years):
     import holidays
 
     # As in Prophet, for compatibility with "TU" for Turkey.
     country = {"TU": "TR"}.get(country, country)
     if not hasattr(holidays, country):
         raise AttributeError(f"Holidays in {country} are not currently supported!")
+    return getattr(holidays, country)(expand=False, language="en_US", years=years)
+
+
+def country_holidays(country, ds):
     days = np.asarray(ds, dtype="datetime64[s]").astype("datetime64[Y]")
     years = (np.unique(days).astype("int64") + 1970).tolist()
-    country_holidays = getattr(holidays, country)(
-        expand=False, language="en_US", years=years
-    )
+    country_holidays = holidays_in(country, years)
     return [
         (name, int(np.datetime64(day, "s").astype("int64")))
         for day in country_holidays
         for name in country_holidays.get_list(day)
     ]
+
+
+def holiday_names(country):
+    # The years of Prophet's `get_holiday_names`.
+    country_holidays = holidays_in(country, range(1995, 2045))
+    return {name for day in country_holidays for name in country_holidays.get_list(day)}
 "#;
 
-/// A country's holidays in the years of `ds`, from the `holidays` package.
-fn country_holiday_rows(py: Python<'_>, country: &str, ds: &[i64]) -> PyResult<Vec<HolidayRow>> {
-    let rows: Vec<(String, i64)> = PyModule::from_code(
+fn country_holidays_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    PyModule::from_code(
         py,
         COUNTRY_HOLIDAYS,
         c"augurs/country_holidays.py",
         c"augurs._country_holidays",
-    )?
-    .getattr("country_holidays")?
-    .call1((country, ds.to_vec()))?
-    .extract()?;
+    )
+}
+
+/// The names of a country's holidays in any year Prophet checks other
+/// components' names against, from the `holidays` package.
+fn country_holiday_names(py: Python<'_>, country: &str) -> PyResult<HashSet<String>> {
+    country_holidays_module(py)?
+        .getattr("holiday_names")?
+        .call1((country,))?
+        .extract()
+}
+
+/// A country's holidays in the years of `ds`, from the `holidays` package.
+fn country_holiday_rows(py: Python<'_>, country: &str, ds: &[i64]) -> PyResult<Vec<HolidayRow>> {
+    let rows: Vec<(String, i64)> = country_holidays_module(py)?
+        .getattr("country_holidays")?
+        .call1((country, ds.to_vec()))?
+        .extract()?;
     Ok(rows
         .into_iter()
         .map(|(holiday, ds)| HolidayRow {

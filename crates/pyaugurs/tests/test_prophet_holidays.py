@@ -151,6 +151,9 @@ def one_holiday(name):
         (lambda: Prophet(holidays=one_holiday("a")).add_regressor("a"), "already used for a holiday"),
         (lambda: Prophet().add_seasonality("m", 30.5, 3).add_regressor("m"), "already used for a seasonality"),
         (lambda: Prophet().add_regressor("x").add_seasonality("x", 30.5, 3), "already used for an added regressor"),
+        # A country's holidays, added before or after.
+        (lambda: Prophet().add_country_holidays("US").add_regressor("Christmas Day"), "is a holiday name in US"),
+        (lambda: Prophet().add_regressor("Christmas Day").add_country_holidays("US"), "already used for an added regressor"),
     ],
 )
 def test_invalid_names(build, match):
