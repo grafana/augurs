@@ -383,7 +383,13 @@ function render() {
   renderTiles(s);
   renderLog();
   if (!current) {
-    clearChart($("forecast-chart"), loadError ?? "Paste a CSV, then press “Use this data”.");
+    const card = $("forecast-card");
+    card.classList.remove("as-table");
+    card.querySelector("[data-table-toggle]").setAttribute("aria-pressed", "false");
+    card.spec = null;
+    const prompt =
+      els.dataset.value === "paste" ? "Paste a CSV, then press “Use this data”." : "Loading data…";
+    clearChart($("forecast-chart"), loadError ?? prompt);
     for (const card of document.querySelectorAll(".components .chart-card")) card.hidden = true;
     $("forecast-legend").replaceChildren();
     $("components-legend").replaceChildren();
@@ -723,7 +729,12 @@ let debounce;
 let regenerate = false;
 form.addEventListener("input", (e) => {
   const { name, type } = e.target;
-  if (name === "dataset") return selectDataset(e.target.value);
+  if (name === "dataset") {
+    // A synthetic slider's pending change mustn't land on the new dataset.
+    clearTimeout(debounce);
+    regenerate = false;
+    return selectDataset(e.target.value);
+  }
   if (e.target.id === "show-changepoints") return render();
   if (name === "paste") return;
   if (name === "growth" && e.target.value === "logistic" && els.cap.value === "")

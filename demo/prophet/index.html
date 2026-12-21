@@ -57,25 +57,25 @@
           <h2 id="dataset-title">Dataset</h2>
           <div id="datasets" class="datasets"></div>
           <div id="synthetic-controls" class="extras" hidden>
-            <label class="field">
+            <label class="field" for="noise">
               <span>Noise <output name="noiseOut"></output></span>
-              <input type="range" name="noise" min="0" max="5" step="0.1" value="1" />
+              <input id="noise" type="range" name="noise" min="0" max="5" step="0.1" value="1" />
             </label>
-            <label class="field">
+            <label class="field" for="seasonality">
               <span>Seasonality <output name="seasonalityOut"></output></span>
-              <input type="range" name="seasonality" min="0" max="3" step="0.1" value="1" />
+              <input id="seasonality" type="range" name="seasonality" min="0" max="3" step="0.1" value="1" />
             </label>
-            <label class="field">
+            <label class="field" for="changes">
               <span>Trend changes <output name="changesOut"></output></span>
-              <input type="range" name="changes" min="0" max="8" step="1" value="3" />
+              <input id="changes" type="range" name="changes" min="0" max="8" step="1" value="3" />
             </label>
-            <label class="field">
+            <label class="field" for="outliers">
               <span>Outliers <output name="outliersOut"></output></span>
-              <input type="range" name="outliers" min="0" max="20" step="1" value="0" />
+              <input id="outliers" type="range" name="outliers" min="0" max="20" step="1" value="0" />
             </label>
-            <label class="field">
+            <label class="field" for="years">
               <span>Length <output name="yearsOut"></output></span>
-              <input type="range" name="years" min="1" max="6" step="1" value="3" />
+              <input id="years" type="range" name="years" min="1" max="6" step="1" value="3" />
             </label>
             <button type="button" id="new-series" class="button">New series</button>
           </div>
@@ -142,17 +142,17 @@
             /></label>
           </div>
           <div data-show="changepoints">
-            <label class="field">
+            <label class="field" for="cps">
               <span>Changepoint prior scale <output name="cpsOut"></output></span>
-              <input type="range" name="cps" min="-3" max="0" step="0.05" value="-1.30103" />
+              <input id="cps" type="range" name="cps" min="-3" max="0" step="0.05" value="-1.30103" />
             </label>
-            <label class="field">
+            <label class="field" for="ncp">
               <span>Potential changepoints <output name="ncpOut"></output></span>
-              <input type="range" name="ncp" min="0" max="50" step="1" value="25" />
+              <input id="ncp" type="range" name="ncp" min="0" max="50" step="1" value="25" />
             </label>
-            <label class="field">
+            <label class="field" for="cpr">
               <span>Changepoint range <output name="cprOut"></output></span>
-              <input type="range" name="cpr" min="0.5" max="1" step="0.05" value="0.8" />
+              <input id="cpr" type="range" name="cpr" min="0.5" max="1" step="0.05" value="0.8" />
             </label>
           </div>
         </section>
@@ -199,13 +199,21 @@
 
         <section class="panel" aria-labelledby="forecast-settings-title">
           <h2 id="forecast-settings-title">Forecast</h2>
-          <label class="field">
+          <label class="field" for="horizon">
             <span>Horizon <output name="horizonOut"></output></span>
-            <input type="range" name="horizon" min="1" max="730" step="1" value="365" />
+            <input id="horizon" type="range" name="horizon" min="1" max="730" step="1" value="365" />
           </label>
-          <label class="field">
+          <label class="field" for="intervalWidth">
             <span>Interval width <output name="intervalWidthOut"></output></span>
-            <input type="range" name="intervalWidth" min="0.5" max="0.99" step="0.01" value="0.8" />
+            <input
+              id="intervalWidth"
+              type="range"
+              name="intervalWidth"
+              min="0.5"
+              max="0.99"
+              step="0.01"
+              value="0.8"
+            />
           </label>
         </section>
       </div>

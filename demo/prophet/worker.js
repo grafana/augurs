@@ -6,14 +6,14 @@ const logs = [];
 for (const level of ["debug", "log", "info", "warn", "error"]) {
   const original = console[level].bind(console);
   console[level] = (...args) => {
-    logs.push(args.join(" ").replace(/;\n/g, ", ").replace(/;$/, "").replace(/ {2,}/, " "));
+    logs.push(args.join(" ").replace(/;\n/g, ", ").replace(/;$/, "").replace(/ {2,}/g, " "));
     original(...args);
   };
 }
 
 const ready = init().then(() => initLogging({ maxLevel: "debug", color: false, showDetailedFields: true }));
 
-// A job is { id, opts, train, fitOpts, future, grids }; `grids` maps a
+// A job is { opts, train, fitOpts, future, grids }; `grids` maps a
 // seasonality's name to the dates to show one cycle of it on.
 self.onmessage = async ({ data: job }) => {
   let model;
@@ -33,9 +33,9 @@ self.onmessage = async ({ data: job }) => {
         profiles[name] = model.predict(grid).seasonalities.get(name);
       }
     }
-    self.postMessage({ id: job.id, ok: true, fitMs, predictMs, forecast, profiles, logs });
+    self.postMessage({ ok: true, fitMs, predictMs, forecast, profiles, logs });
   } catch (e) {
-    self.postMessage({ id: job.id, ok: false, error: e?.message ?? String(e), logs });
+    self.postMessage({ ok: false, error: e?.message ?? String(e), logs });
   } finally {
     model?.free();
   }

@@ -102,7 +102,7 @@ export function parseCsv(text) {
   const lines = text.split(/\r\n|\r|\n/).filter((l) => l.trim() !== "");
   if (lines.length < 3) throw new Error("Need a header row and at least two rows of data.");
   const header = splitRow(lines[0]).map((h) => h.toLowerCase());
-  const [iDs, iY, iCap, iFloor] = ["ds", "y", "cap", "floor"].map((c) => header.indexOf(c));
+  const [iDs, iY] = ["ds", "y"].map((c) => header.indexOf(c));
   if (iDs < 0 || iY < 0) throw new Error('The header row must name a "ds" and a "y" column.');
   const rows = [];
   for (const [n, line] of lines.slice(1).entries()) {
@@ -111,15 +111,11 @@ export function parseCsv(text) {
     if (ds === null || Number.isNaN(ds))
       throw new Error(`Row ${n + 2}: can't read the date "${cells[iDs]}".`);
     const y = num(cells[iY]);
-    if (Number.isFinite(y)) rows.push({ ds, y, cap: num(cells[iCap]), floor: num(cells[iFloor]) });
+    if (Number.isFinite(y)) rows.push({ ds, y });
   }
   if (rows.length < 2) throw new Error("Need at least two rows with a numeric y.");
   rows.sort((a, b) => a.ds - b.ds);
-  const data = { ds: rows.map((r) => r.ds), y: rows.map((r) => r.y) };
-  // A cap or floor column only counts if every row has one.
-  if (iCap >= 0 && rows.every((r) => Number.isFinite(r.cap))) data.cap = rows.map((r) => r.cap);
-  if (iFloor >= 0 && rows.every((r) => Number.isFinite(r.floor))) data.floor = rows.map((r) => r.floor);
-  return data;
+  return { ds: rows.map((r) => r.ds), y: rows.map((r) => r.y) };
 }
 
 // The typical step between rows: whole months for monthly data, else seconds.
@@ -132,12 +128,18 @@ export function inferFreq(ds) {
   return { step };
 }
 
+// Monthly data keeps its day of the month, clamped to shorter months, and a
+// series that ends on a month's last day stays on month ends.
 export function futureDates(last, freq, horizon) {
   const out = new Array(horizon);
   const d = new Date(last * 1000);
+  const [year, month, date] = [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()];
+  const daysIn = (m) => new Date(Date.UTC(year, m + 1, 0)).getUTCDate();
+  const monthEnd = date === daysIn(month);
   for (let i = 0; i < horizon; i++) {
+    const m = month + i + 1;
     out[i] = freq.months
-      ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + i + 1, Math.min(d.getUTCDate(), 28)) / 1000
+      ? Date.UTC(year, m, monthEnd ? daysIn(m) : Math.min(date, daysIn(m))) / 1000
       : last + (i + 1) * freq.step;
   }
   return out;
