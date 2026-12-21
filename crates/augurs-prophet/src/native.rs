@@ -167,9 +167,9 @@ impl Optimizer for NativeOptimizer {
     /// position, with a warning. Either way, a warning is logged if any
     /// chain's draws end up far below the best's.
     ///
-    /// With more than 1,000 parameters, or `beta` coefficients to integrate
-    /// out, the sampler neither whitens nor integrates out `beta`, and warns:
-    /// setting them up would take too much memory and time.
+    /// The sampler doesn't whiten a model with more than 1,000 parameters,
+    /// nor integrate out more than 1,000 coefficients of `beta`, and warns
+    /// instead: setting them up would take too much memory and time.
     fn sample(
         &self,
         init: &InitialParams,
@@ -596,15 +596,17 @@ impl<'a> Collapsed<'a> {
                 xw[(i, j)] = x * w;
             }
         }
-        // The SVD doesn't end on a matrix that isn't finite, so leave that to
-        // the joint density, which reports it.
-        if !xw.iter().all(|v| v.is_finite()) {
-            return None;
-        }
         // `X W` and its `R` have the same singular values and right singular
         // vectors. Forming `W X'X W` instead would square its condition
         // number, and could round away directions that the data identify.
-        let svd = nalgebra::SVD::new_unordered(xw.qr().r(), false, true);
+        let r = xw.qr().r();
+        // The SVD doesn't end on a matrix that isn't finite, which `X W` can
+        // give, or its QR decomposition if it overflows: leave that to the
+        // joint density, which reports it.
+        if !r.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let svd = nalgebra::SVD::new_unordered(r, false, true);
         let v_t = svd.v_t.expect("V is computed");
         Some(Self {
             inputs: inputs.clone(),
@@ -2666,10 +2668,13 @@ mod test {
             let data = data(trend, multiplicative);
             assert!(Collapsed::new(&data, &Model::new(&data, true).unwrap()).is_none());
         }
-        // Nor one whose features aren't finite.
-        let mut infinite = data(TrendIndicator::Logistic, false);
-        infinite.X[0] = f64::INFINITY;
-        assert!(Collapsed::new(&infinite, &Model::new(&infinite, true).unwrap()).is_none());
+        // Nor one whose features aren't finite, or whose QR decomposition
+        // overflows.
+        for x in [f64::INFINITY, 1e200] {
+            let mut infinite = data(TrendIndicator::Logistic, false);
+            infinite.X[0] = x;
+            assert!(Collapsed::new(&infinite, &Model::new(&infinite, true).unwrap()).is_none());
+        }
 
         let data = data(TrendIndicator::Logistic, false);
         let mut model = Model::new(&data, true).unwrap();

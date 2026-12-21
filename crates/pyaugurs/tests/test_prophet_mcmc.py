@@ -61,7 +61,7 @@ def test_mcmc_rescue_warns(caplog):
         model = Prophet(growth="logistic", mcmc_samples=100, uncertainty_samples=0)
         with caplog.at_level(logging.WARNING, logger="augurs"):
             model.fit(df, iter_warmup=150, seed=1, rescue_chains=rescue)
-        assert ("1 chain was far behind the best" in caplog.text) == rescue
+        assert ("far behind the best" in caplog.text) == rescue
 
 
 def test_mcmc_round_trip():

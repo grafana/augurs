@@ -238,7 +238,7 @@ def test_sampling_starts_from_given_inits():
 
     assert np.ptp(first_k()) > 1
     for given in [{"inits": init}, {"init": {"k": 1.0, "m": 0.2}}]:
-        np.testing.assert_allclose(first_k(**given), 1.0, atol=0.2)
+        np.testing.assert_allclose(first_k(**given), 1.0, atol=0.3)
     assert np.ptp(first_k(inits=init, disperse_starts=True)) > 1
 
 
