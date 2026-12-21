@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `augurs-prophet` - [0.11.2](https://github.com/grafana/augurs/compare/augurs-prophet-v0.11.1...augurs-prophet-v0.11.2) - 2026-12-21
+
+### Other
+- *(deps)* bump the rust-dependencies group across 1 directory with 3 updates ([#635](https://github.com/grafana/augurs/pull/635))
+
 ## `augurs` - [0.11.1](https://github.com/grafana/augurs/compare/augurs-v0.11.0...augurs-v0.11.1) - 2026-12-18
 
 ### Added
