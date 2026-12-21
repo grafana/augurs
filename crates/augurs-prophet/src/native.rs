@@ -85,6 +85,10 @@ const RESCUE_TAIL: usize = 25;
 /// How much higher a chain's mean potential must be than the best chain's
 /// for it to count as far behind, in nats.
 const RESCUE_MARGIN: f64 = 20.0;
+/// The most parameters for which the sampler sets up dense matrices of them,
+/// to whiten the model or integrate out `beta`. Those take memory in the
+/// square of their number and time in its cube: 8 MB at this size.
+const MAX_DENSE: usize = 1_000;
 
 impl Optimizer for NativeOptimizer {
     fn optimize(
@@ -160,6 +164,10 @@ impl Optimizer for NativeOptimizer {
     /// warmup if that's fewer, any chain whose log density is far below the
     /// best chain's is moved to the best chain's position, and a warning is
     /// logged if any chain's draws still end up far below the best's.
+    ///
+    /// With more than 1,000 parameters, or `beta` coefficients to integrate
+    /// out, the sampler neither whitens nor integrates out `beta`, and warns:
+    /// setting them up would take too much memory and time.
     fn sample(
         &self,
         init: &InitialParams,
@@ -417,6 +425,14 @@ impl Whitening {
         let Likelihood::Projected(projected) = &model.likelihood else {
             return None;
         };
+        if x0.len() > MAX_DENSE {
+            tracing::warn!(
+                "sampling without whitening, which may mix slowly: the model has {} \
+                 parameters, more than {MAX_DENSE}",
+                x0.len()
+            );
+            return None;
+        }
         let mut m = model.clone();
         let center = minimize(
             &mut |x: &[f64], g: &mut [f64]| m.eval(x, g),
@@ -536,6 +552,13 @@ impl<'a> Collapsed<'a> {
             return None;
         }
         let q = additive.len();
+        if q > MAX_DENSE {
+            tracing::warn!(
+                "sampling beta rather than integrating it out, which may mix slowly: \
+                 it has {q} coefficients, more than {MAX_DENSE}"
+            );
+            return None;
+        }
         let w: Vec<f64> = additive
             .iter()
             .map(|(k, _)| inputs.beta_precision[*k].sqrt().recip())
@@ -2808,6 +2831,26 @@ mod test {
             })
             .sum();
         assert!((variance * 257.0 - 1.0).abs() < 1e-6, "{variance}");
+    }
+
+    /// With more parameters than the sampler sets up dense matrices for, it
+    /// neither whitens the model nor integrates out `beta`.
+    #[test]
+    fn no_dense_matrices_for_many_parameters() {
+        let k = MAX_DENSE + 1;
+        for trend in [TrendIndicator::Linear, TrendIndicator::Logistic] {
+            let mut data = data(trend, false);
+            let n = data.y.len();
+            data.K = k as i32;
+            data.s_a = vec![1; k];
+            data.s_m = vec![0; k];
+            data.X = noise(n * k, 2);
+            data.sigmas = vec![pf(1.0); k];
+            let model = Model::new(&data, true).unwrap();
+            let x0 = vec![0.0; model.inputs.n_params()];
+            assert!(Whitening::new(&model, &x0).is_none());
+            assert!(Collapsed::new(&data, &model).is_none());
+        }
     }
 
     #[test]
