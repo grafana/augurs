@@ -20,11 +20,17 @@ use crate::{
     TrainingData,
 };
 
+/// The version of the format that models are serialized in. Models saved
+/// by augurs 0.11.1, before it was recorded, read as version 0.
+const FORMAT_VERSION: u32 = 1;
+
 /// The Prophet time series forecasting model.
 ///
 /// With the `serde` feature, a model (fitted or not) can be serialized and
 /// deserialized, for example to store a fitted model and predict with it later.
-/// The optimizer isn't serialized: deserializing uses `O::default()`.
+/// The optimizer isn't serialized: deserializing uses `O::default()`. Models
+/// serialized by a later version of augurs, in a format this one can't read,
+/// are refused.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
@@ -32,6 +38,14 @@ use crate::{
     serde(bound(serialize = "", deserialize = "O: Default"))
 )]
 pub struct Prophet<O> {
+    /// The version of the format the model was serialized in, if it was
+    /// deserialized and not fit since, otherwise [`FORMAT_VERSION`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, deserialize_with = "known_format_version")
+    )]
+    format_version: u32,
+
     /// Options to be used for fitting.
     opts: ProphetOptions,
 
@@ -121,6 +135,7 @@ impl<O> Prophet<O> {
     /// Create a new Prophet model with the given options and optimizer.
     pub fn new(opts: ProphetOptions, optimizer: O) -> Self {
         Self {
+            format_version: FORMAT_VERSION,
             opts,
             regressors: BTreeMap::new(),
             seasonalities: BTreeMap::new(),
@@ -236,6 +251,13 @@ impl<O> Prophet<O> {
         else {
             return Err(Error::ModelNotFit);
         };
+        let has_holidays = self
+            .train_holiday_names
+            .as_ref()
+            .is_some_and(|h| !h.is_empty());
+        if self.format_version == 0 && has_holidays {
+            return Err(Error::OutdatedHolidays);
+        }
         let (df, regressor_draws) = match data {
             Some(mut data) => {
                 let regressor_draws = self.predict_regressors(&mut data, scales, uncertainty)?;
@@ -426,6 +448,7 @@ impl<O> Prophet<O> {
     fn map_optimizer<P>(self, f: impl FnOnce(O) -> P) -> Prophet<P> {
         Prophet {
             optimizer: f(self.optimizer),
+            format_version: self.format_version,
             opts: self.opts,
             regressors: self.regressors,
             regressor_predictors: self.regressor_predictors,
@@ -443,6 +466,21 @@ impl<O> Prophet<O> {
             train_component_columns: self.train_component_columns,
         }
     }
+}
+
+/// Refuses models serialized in a later format than this version reads.
+#[cfg(feature = "serde")]
+fn known_format_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let version = <u32 as serde::Deserialize>::deserialize(deserializer)?;
+    if version > FORMAT_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "model was serialized in format {version} by a later version of augurs, \
+             but this one reads up to format {FORMAT_VERSION}"
+        )));
+    }
+    Ok(version)
 }
 
 impl<O: Optimizer + 'static> Prophet<O> {
@@ -481,6 +519,7 @@ impl<O: Optimizer> Prophet<O> {
                 .optimize(&init, &preprocessed.data, &opts)
                 .map_err(|e| Error::OptimizationFailed(e.to_string()))?,
         };
+        self.format_version = FORMAT_VERSION;
         self.optimized = Some(optimized);
         self.samples = None;
         self.fold_placeholder_delta();
@@ -521,6 +560,7 @@ impl<O: Optimizer> Prophet<O> {
                 (mean, Some(samples))
             }
         };
+        self.format_version = FORMAT_VERSION;
         self.optimized = Some(optimized);
         self.samples = samples;
         self.fold_placeholder_delta();
@@ -1636,6 +1676,36 @@ mod test_serde {
             restored.make_future_dataframe(1.try_into().unwrap(), crate::IncludeHistory::No),
             Err(Error::MissingHistory)
         ));
+    }
+
+    /// Models saved by augurs 0.11.1, before the format had a version,
+    /// predict as they did then, unless they have holidays: their features
+    /// now come in another order.
+    #[test]
+    fn load_0_11_1() {
+        #[derive(serde::Deserialize)]
+        struct Saved {
+            model: Prophet<NativeOptimizer>,
+            ds: Vec<TimestampSeconds>,
+            yhat: Vec<f64>,
+        }
+        let load = |json| serde_json::from_str::<Saved>(json).unwrap();
+        let saved = load(include_str!("../data/prophet-0.11.1.json"));
+        let yhat = saved.model.predict(PredictionData::new(saved.ds)).unwrap();
+        for (a, b) in yhat.yhat.point.iter().zip(&saved.yhat) {
+            assert!((a - b).abs() < 1e-9 * b.abs(), "{a} vs {b}");
+        }
+        let saved = load(include_str!("../data/prophet-0.11.1-holidays.json"));
+        assert!(matches!(
+            saved.model.predict(PredictionData::new(saved.ds)),
+            Err(Error::OutdatedHolidays)
+        ));
+
+        // A later format is refused.
+        let mut json = serde_json::to_value(Prophet::new(Default::default(), ())).unwrap();
+        json["format_version"] = (super::FORMAT_VERSION + 1).into();
+        let err = serde_json::from_value::<Prophet<()>>(json).unwrap_err();
+        assert!(err.to_string().contains("later version of augurs"), "{err}");
     }
 
     #[test]
