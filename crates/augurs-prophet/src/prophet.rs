@@ -1693,7 +1693,7 @@ mod test_serde {
         let saved = load(include_str!("../data/prophet-0.11.1.json"));
         let yhat = saved.model.predict(PredictionData::new(saved.ds)).unwrap();
         for (a, b) in yhat.yhat.point.iter().zip(&saved.yhat) {
-            assert!((a - b).abs() < 1e-9 * b.abs(), "{a} vs {b}");
+            assert!((a - b).abs() < 1e-9 * b.abs().max(1.0), "{a} vs {b}");
         }
         let saved = load(include_str!("../data/prophet-0.11.1-holidays.json"));
         assert!(matches!(

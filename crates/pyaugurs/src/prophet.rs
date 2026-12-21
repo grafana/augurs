@@ -1821,9 +1821,10 @@ fn prophet_error(e: Error) -> PyErr {
         Error::NaNValue { column } => {
             PyValueError::new_err(format!("Found NaN in column '{column}'"))
         }
-        Error::OptimizationFailed(_) | Error::ModelNotFit | Error::MissingHistory => {
-            PyRuntimeError::new_err(e.to_string())
-        }
+        Error::OptimizationFailed(_)
+        | Error::ModelNotFit
+        | Error::MissingHistory
+        | Error::OutdatedHolidays => PyRuntimeError::new_err(e.to_string()),
         _ => PyValueError::new_err(e.to_string()),
     }
 }
