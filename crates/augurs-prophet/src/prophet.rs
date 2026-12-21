@@ -483,6 +483,7 @@ impl<O: Optimizer> Prophet<O> {
         };
         self.optimized = Some(optimized);
         self.samples = None;
+        self.fold_placeholder_delta();
         self.regressor_predictors = regressor_predictors;
         self.history = Some(preprocessed.history);
         self.history_dates = Some(preprocessed.history_dates);
@@ -522,11 +523,36 @@ impl<O: Optimizer> Prophet<O> {
         };
         self.optimized = Some(optimized);
         self.samples = samples;
+        self.fold_placeholder_delta();
         self.regressor_predictors = regressor_predictors;
         self.history = Some(preprocessed.history);
         self.history_dates = Some(preprocessed.history_dates);
         self.init = Some(init);
         Ok(())
+    }
+
+    /// With no changepoints, folds the rate change at the placeholder
+    /// changepoint, at the start of the history, into the base rate, for the
+    /// fit and each draw, as Prophet does. Otherwise predictions would add
+    /// rate changes as large as the placeholder's to the future trend.
+    ///
+    /// As in Prophet, this moves a logistic trend slightly, by `m * delta`
+    /// in its exponent.
+    fn fold_placeholder_delta(&mut self) {
+        if !self.changepoints.as_ref().is_some_and(Vec::is_empty) {
+            return;
+        }
+        let fold = |k: &mut f64, delta: &mut [f64]| {
+            *k += delta.iter_mut().map(std::mem::take).sum::<f64>();
+        };
+        if let Some(params) = &mut self.optimized {
+            fold(&mut params.k, &mut params.delta);
+        }
+        if let Some(samples) = &mut self.samples {
+            for (k, delta) in samples.k.iter_mut().zip(&mut samples.delta) {
+                fold(k, delta);
+            }
+        }
     }
 
     /// The data to fit each regressor's model to, for those that have
@@ -1278,6 +1304,58 @@ mod test_fit {
         assert_all_close(
             &prophet.predict(None).unwrap().yhat.point,
             &vec![5.0; train.len()],
+        );
+    }
+
+    /// With no changepoints, the placeholder's rate change is folded into
+    /// the base rate, as in Prophet, so only the draws' own rates make the
+    /// future trend uncertain.
+    #[test]
+    fn fit_without_changepoints() {
+        let day = 86_400;
+        let y = (0..60).map(|i| 10.0 + 0.1 * i as f64 + 0.1 * (i as f64).sin());
+        let train = TrainingData::new((0..60).map(|i| i * day).collect(), y.collect()).unwrap();
+        let opts = ProphetOptions {
+            n_changepoints: 0,
+            weekly_seasonality: crate::SeasonalityOption::Manual(false),
+            ..Default::default()
+        };
+        // With Newton's method, as Prophet uses for fewer than 100 points.
+        let newton = crate::optimizer::OptimizeOpts {
+            algorithm: Some(crate::optimizer::Algorithm::Newton),
+            ..Default::default()
+        };
+        let mut map = Prophet::new(opts.clone(), NativeOptimizer::new());
+        map.fit(train.clone(), newton).unwrap();
+        assert_eq!(map.optimized.as_ref().unwrap().delta, vec![0.0]);
+
+        let mut mcmc = Prophet::new(opts, NativeOptimizer::new());
+        let sample_opts = SampleOpts {
+            warmup: Some(100),
+            samples: Some(100),
+            seed: Some(1),
+            ..Default::default()
+        };
+        mcmc.fit_mcmc(train, sample_opts).unwrap();
+        assert!(mcmc
+            .samples
+            .as_ref()
+            .unwrap()
+            .delta
+            .iter()
+            .all(|d| d == &[0.0]));
+        assert_eq!(mcmc.optimized.as_ref().unwrap().delta, vec![0.0]);
+        // 120 days past the history, the draws' rates make the trend's
+        // interval about 4.4 times as wide as at its end; adding changes
+        // like the placeholder's made it 86 times as wide.
+        let future = PredictionData::new((0..180).map(|i| i * day).collect());
+        let trend = mcmc.predict(future).unwrap().trend;
+        let width = |i: usize| trend.upper.as_ref().unwrap()[i] - trend.lower.as_ref().unwrap()[i];
+        assert!(
+            width(179) < 6.0 * width(59),
+            "{} vs {}",
+            width(179),
+            width(59)
         );
     }
 
