@@ -48,6 +48,22 @@ def test_forecast_matches_prophets(opts):
         np.testing.assert_allclose(native[col], stan[col], atol=0.05, err_msg=col)
 
 
+def test_unsorted_frames_keep_their_bounds():
+    # Rows are sorted by date along with their cap and floor, so shuffled
+    # frames give the same forecast, in date order, as in Prophet.
+    df = regressor_df()[["ds", "y"]]
+    t = np.arange(len(df))
+    df["cap"] = 20.0 + 0.02 * t
+    df["floor"] = 0.01 * t
+    future = df.drop(columns="y")
+    order = np.random.default_rng(1).permutation(len(df))
+    forecasts = [
+        Prophet(growth="logistic", uncertainty_samples=0).fit(train).predict(test)
+        for train, test in [(df, future), (df.iloc[order], future.iloc[order])]
+    ]
+    pd.testing.assert_frame_equal(*forecasts)
+
+
 def test_arrays_in_arrays_out():
     df = {k: v.to_numpy() for k, v in regressor_df().items()}
     model = Prophet().fit(df)
