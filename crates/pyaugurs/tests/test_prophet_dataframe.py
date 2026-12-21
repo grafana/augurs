@@ -51,7 +51,7 @@ def test_forecast_matches_prophets(opts):
 def test_unsorted_frames_keep_their_bounds():
     # Rows are sorted by date along with their cap and floor, so shuffled
     # frames give the same forecast, in date order, as in Prophet.
-    df = regressor_df()[["ds", "y"]]
+    df = regressor_df()[["ds", "y"]].copy()
     t = np.arange(len(df))
     df["cap"] = 20.0 + 0.02 * t
     df["floor"] = 0.01 * t
