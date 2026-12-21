@@ -310,8 +310,8 @@ impl<O> Prophet<O> {
             mut y,
             mut seasonality_conditions,
             mut x,
-            floor,
-            cap,
+            mut floor,
+            mut cap,
         }: TrainingData,
         scales: Option<Scales>,
     ) -> Result<(ProcessedData, Scales), Error> {
@@ -348,6 +348,9 @@ impl<O> Prophet<O> {
         }
         for regressor in x.values_mut() {
             *regressor = sort_indices.iter().map(|i| regressor[*i]).collect();
+        }
+        for column in [&mut floor, &mut cap].into_iter().flatten() {
+            *column = sort_indices.iter().map(|i| column[*i]).collect();
         }
 
         let scales = scales
@@ -1144,6 +1147,26 @@ mod test {
         assert_approx_eq!(history.t.iter().copied().nanmin(true), 0.0);
         assert_approx_eq!(history.t.iter().copied().nanmax(true), 1.0);
         assert_approx_eq!(history.y_scaled.iter().copied().nanmax(true), 1.0);
+    }
+
+    /// Rows are sorted by date, with their cap and floor.
+    #[test]
+    fn setup_dataframe_sorts_cap_and_floor() {
+        let opts = ProphetOptions {
+            growth: GrowthType::Logistic,
+            ..ProphetOptions::default()
+        };
+        let prophet = Prophet::new(opts, MockOptimizer::new());
+        let data = TrainingData::new(vec![3, 1, 2], vec![30.0, 10.0, 20.0])
+            .unwrap()
+            .with_floor(vec![3.0, 1.0, 2.0])
+            .unwrap()
+            .with_cap(vec![300.0, 100.0, 200.0])
+            .unwrap();
+        let (history, _) = prophet.setup_dataframe(data, None).unwrap();
+        assert_eq!(history.ds, vec![1, 2, 3]);
+        assert_eq!(history.floor, vec![1.0, 2.0, 3.0]);
+        assert_eq!(history.cap, Some(vec![100.0, 200.0, 300.0]));
     }
 
     #[test]

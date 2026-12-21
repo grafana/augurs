@@ -20,11 +20,17 @@ use crate::{
     TrainingData,
 };
 
+/// The version of the format that models are serialized in. Models saved
+/// by augurs 0.11.1, before it was recorded, read as version 0.
+const FORMAT_VERSION: u32 = 1;
+
 /// The Prophet time series forecasting model.
 ///
 /// With the `serde` feature, a model (fitted or not) can be serialized and
 /// deserialized, for example to store a fitted model and predict with it later.
-/// The optimizer isn't serialized: deserializing uses `O::default()`.
+/// The optimizer isn't serialized: deserializing uses `O::default()`. Models
+/// serialized by a later version of augurs, in a format this one can't read,
+/// are refused.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
@@ -32,6 +38,14 @@ use crate::{
     serde(bound(serialize = "", deserialize = "O: Default"))
 )]
 pub struct Prophet<O> {
+    /// The version of the format the model was serialized in, if it was
+    /// deserialized and not fit since, otherwise [`FORMAT_VERSION`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, deserialize_with = "known_format_version")
+    )]
+    format_version: u32,
+
     /// Options to be used for fitting.
     opts: ProphetOptions,
 
@@ -121,6 +135,7 @@ impl<O> Prophet<O> {
     /// Create a new Prophet model with the given options and optimizer.
     pub fn new(opts: ProphetOptions, optimizer: O) -> Self {
         Self {
+            format_version: FORMAT_VERSION,
             opts,
             regressors: BTreeMap::new(),
             seasonalities: BTreeMap::new(),
@@ -236,6 +251,13 @@ impl<O> Prophet<O> {
         else {
             return Err(Error::ModelNotFit);
         };
+        let has_holidays = self
+            .train_holiday_names
+            .as_ref()
+            .is_some_and(|h| !h.is_empty());
+        if self.format_version == 0 && has_holidays {
+            return Err(Error::OutdatedHolidays);
+        }
         let (df, regressor_draws) = match data {
             Some(mut data) => {
                 let regressor_draws = self.predict_regressors(&mut data, scales, uncertainty)?;
@@ -426,6 +448,7 @@ impl<O> Prophet<O> {
     fn map_optimizer<P>(self, f: impl FnOnce(O) -> P) -> Prophet<P> {
         Prophet {
             optimizer: f(self.optimizer),
+            format_version: self.format_version,
             opts: self.opts,
             regressors: self.regressors,
             regressor_predictors: self.regressor_predictors,
@@ -443,6 +466,21 @@ impl<O> Prophet<O> {
             train_component_columns: self.train_component_columns,
         }
     }
+}
+
+/// Refuses models serialized in a later format than this version reads.
+#[cfg(feature = "serde")]
+fn known_format_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let version = <u32 as serde::Deserialize>::deserialize(deserializer)?;
+    if version > FORMAT_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "model was serialized in format {version} by a later version of augurs, \
+             but this one reads up to format {FORMAT_VERSION}"
+        )));
+    }
+    Ok(version)
 }
 
 impl<O: Optimizer + 'static> Prophet<O> {
@@ -481,8 +519,10 @@ impl<O: Optimizer> Prophet<O> {
                 .optimize(&init, &preprocessed.data, &opts)
                 .map_err(|e| Error::OptimizationFailed(e.to_string()))?,
         };
+        self.format_version = FORMAT_VERSION;
         self.optimized = Some(optimized);
         self.samples = None;
+        self.fold_placeholder_delta();
         self.regressor_predictors = regressor_predictors;
         self.history = Some(preprocessed.history);
         self.history_dates = Some(preprocessed.history_dates);
@@ -520,13 +560,39 @@ impl<O: Optimizer> Prophet<O> {
                 (mean, Some(samples))
             }
         };
+        self.format_version = FORMAT_VERSION;
         self.optimized = Some(optimized);
         self.samples = samples;
+        self.fold_placeholder_delta();
         self.regressor_predictors = regressor_predictors;
         self.history = Some(preprocessed.history);
         self.history_dates = Some(preprocessed.history_dates);
         self.init = Some(init);
         Ok(())
+    }
+
+    /// With no changepoints, folds the rate change at the placeholder
+    /// changepoint, at the start of the history, into the base rate, for the
+    /// fit and each draw, as Prophet does. Otherwise predictions would add
+    /// rate changes as large as the placeholder's to the future trend.
+    ///
+    /// As in Prophet, this moves a logistic trend slightly, by `m * delta`
+    /// in its exponent.
+    fn fold_placeholder_delta(&mut self) {
+        if !self.changepoints.as_ref().is_some_and(Vec::is_empty) {
+            return;
+        }
+        let fold = |k: &mut f64, delta: &mut [f64]| {
+            *k += delta.iter_mut().map(std::mem::take).sum::<f64>();
+        };
+        if let Some(params) = &mut self.optimized {
+            fold(&mut params.k, &mut params.delta);
+        }
+        if let Some(samples) = &mut self.samples {
+            for (k, delta) in samples.k.iter_mut().zip(&mut samples.delta) {
+                fold(k, delta);
+            }
+        }
     }
 
     /// The data to fit each regressor's model to, for those that have
@@ -1416,6 +1482,58 @@ mod test_fit {
         assert_eq!(mcmc.samples.as_ref().unwrap().len(), 40);
     }
 
+    /// With no changepoints, the placeholder's rate change is folded into
+    /// the base rate, as in Prophet, so only the draws' own rates make the
+    /// future trend uncertain.
+    #[test]
+    fn fit_without_changepoints() {
+        let day = 86_400;
+        let y = (0..60).map(|i| 10.0 + 0.1 * i as f64 + 0.1 * (i as f64).sin());
+        let train = TrainingData::new((0..60).map(|i| i * day).collect(), y.collect()).unwrap();
+        let opts = ProphetOptions {
+            n_changepoints: 0,
+            weekly_seasonality: crate::SeasonalityOption::Manual(false),
+            ..Default::default()
+        };
+        // With Newton's method, as Prophet uses for fewer than 100 points.
+        let newton = crate::optimizer::OptimizeOpts {
+            algorithm: Some(crate::optimizer::Algorithm::Newton),
+            ..Default::default()
+        };
+        let mut map = Prophet::new(opts.clone(), NativeOptimizer::new());
+        map.fit(train.clone(), newton).unwrap();
+        assert_eq!(map.optimized.as_ref().unwrap().delta, vec![0.0]);
+
+        let mut mcmc = Prophet::new(opts, NativeOptimizer::new());
+        let sample_opts = SampleOpts {
+            warmup: Some(100),
+            samples: Some(100),
+            seed: Some(1),
+            ..Default::default()
+        };
+        mcmc.fit_mcmc(train, sample_opts).unwrap();
+        assert!(mcmc
+            .samples
+            .as_ref()
+            .unwrap()
+            .delta
+            .iter()
+            .all(|d| d == &[0.0]));
+        assert_eq!(mcmc.optimized.as_ref().unwrap().delta, vec![0.0]);
+        // 120 days past the history, the draws' rates make the trend's
+        // interval about 4.4 times as wide as at its end; adding changes
+        // like the placeholder's made it 86 times as wide.
+        let future = PredictionData::new((0..180).map(|i| i * day).collect());
+        let trend = mcmc.predict(future).unwrap().trend;
+        let width = |i: usize| trend.upper.as_ref().unwrap()[i] - trend.lower.as_ref().unwrap()[i];
+        assert!(
+            width(179) < 6.0 * width(59),
+            "{} vs {}",
+            width(179),
+            width(59)
+        );
+    }
+
     // Regression test for https://github.com/grafana/augurs/issues/209.
     #[test]
     fn fit_with_nans() {
@@ -1693,6 +1811,36 @@ mod test_serde {
             restored.make_future_dataframe(1.try_into().unwrap(), crate::IncludeHistory::No),
             Err(Error::MissingHistory)
         ));
+    }
+
+    /// Models saved by augurs 0.11.1, before the format had a version,
+    /// predict as they did then, unless they have holidays: their features
+    /// now come in another order.
+    #[test]
+    fn load_0_11_1() {
+        #[derive(serde::Deserialize)]
+        struct Saved {
+            model: Prophet<NativeOptimizer>,
+            ds: Vec<TimestampSeconds>,
+            yhat: Vec<f64>,
+        }
+        let load = |json| serde_json::from_str::<Saved>(json).unwrap();
+        let saved = load(include_str!("../data/prophet-0.11.1.json"));
+        let yhat = saved.model.predict(PredictionData::new(saved.ds)).unwrap();
+        for (a, b) in yhat.yhat.point.iter().zip(&saved.yhat) {
+            assert!((a - b).abs() < 1e-9 * b.abs(), "{a} vs {b}");
+        }
+        let saved = load(include_str!("../data/prophet-0.11.1-holidays.json"));
+        assert!(matches!(
+            saved.model.predict(PredictionData::new(saved.ds)),
+            Err(Error::OutdatedHolidays)
+        ));
+
+        // A later format is refused.
+        let mut json = serde_json::to_value(Prophet::new(Default::default(), ())).unwrap();
+        json["format_version"] = (super::FORMAT_VERSION + 1).into();
+        let err = serde_json::from_value::<Prophet<()>>(json).unwrap_err();
+        assert!(err.to_string().contains("later version of augurs"), "{err}");
     }
 
     #[test]

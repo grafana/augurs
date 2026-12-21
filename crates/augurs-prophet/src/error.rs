@@ -94,6 +94,12 @@ pub enum Error {
     /// dates to predict on instead.
     #[error("Model has no training history; pass the data to predict on")]
     MissingHistory,
+    /// The model was saved by augurs 0.11.1 with holidays, whose features
+    /// now come in another order, so it can't predict.
+    ///
+    /// Fit the model again.
+    #[error("Model was saved by augurs 0.11.1 with holidays, whose features now come in another order; fit it again")]
+    OutdatedHolidays,
     /// It was not possible to infer the frequency of the dates.
     ///
     /// This can happen if the dates are not evenly spaced, and
