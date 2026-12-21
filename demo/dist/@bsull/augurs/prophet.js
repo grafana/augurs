@@ -68,6 +68,8 @@ export class Prophet {
     }
     /**
      * Fit the model to some training data.
+     *
+     * With `mcmcSamples`, this samples with MCMC, and `opts` is unused.
      * @param {ProphetTrainingData} data
      * @param {ProphetOptimizeOptions | null} [opts]
      */
