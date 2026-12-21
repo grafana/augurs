@@ -240,11 +240,12 @@ class Runner {
   #worker = null;
   #pending = null;
 
-  run(job) {
+  // `onPhase` hears when the fit starts and when it ends, before the result.
+  run(job, onPhase) {
     this.cancel();
     this.#worker ??= this.#spawn();
     return new Promise((resolve) => {
-      this.#pending = resolve;
+      this.#pending = { resolve, onPhase };
       this.#worker.postMessage(job);
     });
   }
@@ -260,11 +261,11 @@ class Runner {
   #spawn() {
     const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     const settle = (result) => {
-      const resolve = this.#pending;
+      const pending = this.#pending;
       this.#pending = null;
-      resolve?.(result);
+      pending?.resolve(result);
     };
-    worker.onmessage = (e) => settle(e.data);
+    worker.onmessage = (e) => (e.data.phase ? this.#pending?.onPhase(e.data) : settle(e.data));
     worker.onerror = (e) => {
       e.preventDefault();
       worker.terminate();
@@ -358,13 +359,21 @@ function run() {
       st.status = { error: invalid };
       continue;
     }
-    st.status = { started: performance.now() };
+    st.status = { running: true };
+    const onPhase = ({ phase, fitMs }) => {
+      if (st.key !== key) return;
+      st.status = phase === "fit" ? { running: true, fitStart: performance.now() } : { running: true, fitMs };
+      renderTiles(settings());
+    };
     st.runner
-      .run({
-        ...job,
-        opts: kind === "mcmc" ? { ...job.opts, mcmcSamples: s.mcmcSamples } : job.opts,
-        fitOpts: kind === "map" ? { algorithm: s.algorithm } : undefined,
-      })
+      .run(
+        {
+          ...job,
+          opts: kind === "mcmc" ? { ...job.opts, mcmcSamples: s.mcmcSamples } : job.opts,
+          fitOpts: kind === "map" ? { algorithm: s.algorithm } : undefined,
+        },
+        onPhase,
+      )
       .then((res) => {
         if (st.key !== key) return;
         st.logs = res.logs;
@@ -446,16 +455,23 @@ function renderTiles(s) {
       kind === "map"
         ? `MAP · ${s.algorithm === "newton" ? "Newton" : "L-BFGS"}`
         : `MCMC · ${s.mcmcSamples} samples`;
-    tile.classList.toggle("is-running", Boolean(status?.started));
+    tile.classList.toggle("is-running", Boolean(status?.running));
     tile.classList.toggle("is-error", Boolean(status?.error));
-    if (status?.started) {
-      const elapsed = ms(performance.now() - status.started);
-      setTile(
-        tile,
-        elapsed,
-        kind === "map" ? "fitting…" : "sampling…",
-        result ? "The faded lines are the last fit." : "",
-      );
+    if (status?.running) {
+      // The worker says when the fit starts and ends. The count shows only after
+      // a second: a shorter fit ends before it means anything, and the end
+      // reaches this thread a little late when it's busy drawing.
+      const { fitStart, fitMs } = status;
+      const elapsed = fitStart === undefined ? 0 : performance.now() - fitStart;
+      const [value, unit] =
+        fitMs !== undefined
+          ? [ms(fitMs), "to fit"]
+          : [
+              elapsed >= 1000 ? ms(elapsed) : "–",
+              fitStart === undefined ? "starting…" : kind === "map" ? "fitting…" : "sampling…",
+            ];
+      const notes = [fitMs !== undefined && "Predicting…", result && "The faded lines are the last fit."];
+      setTile(tile, value, unit, notes.filter(Boolean).join(" "));
     } else if (status?.error) {
       setTile(tile, "–", "", status.error);
     } else if (result) {
@@ -490,7 +506,7 @@ function meanHalfWidth(r) {
 }
 
 setInterval(() => {
-  if (KINDS.some((kind) => state[kind].status?.started)) renderTiles(settings());
+  if (KINDS.some((kind) => state[kind].status?.running)) renderTiles(settings());
 }, 100);
 
 // Values predicted at `ds`, placed on the chart's x values (an older forecast

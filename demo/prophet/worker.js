@@ -21,9 +21,12 @@ self.onmessage = async ({ data: job }) => {
     await ready;
     logs.length = 0;
     model = new Prophet(job.opts);
+    // Say when the fit starts and ends, so the page's timer counts the fit alone.
+    self.postMessage({ phase: "fit" });
     let start = performance.now();
     model.fit(job.train, job.fitOpts);
     const fitMs = performance.now() - start;
+    self.postMessage({ phase: "predict", fitMs });
     start = performance.now();
     const forecast = model.predict(job.future);
     const predictMs = performance.now() - start;
