@@ -1097,6 +1097,7 @@ mod test {
             beta: betas,
             divergences: 0,
             max_treedepth_hits: 0,
+            rescued_chains: 0,
         });
         let predictions = prophet.predict(None).unwrap();
         for name in ["daily", "weekly"] {

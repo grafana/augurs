@@ -156,14 +156,16 @@ impl Optimizer for NativeOptimizer {
     /// them. The marginal posterior often has modes much poorer than the
     /// best, such as ones in which the changepoints' rate adjustments rather
     /// than `k` and `m` carry the trend, and a chain that falls into one
-    /// rarely leaves it. So the chains don't all start from `init`: the
-    /// first starts where `k`, `m` and `sigma_obs` fit best with the rate
-    /// adjustments held at `init`'s, found with L-BFGS, and the others from
-    /// `k` and `m` drawn uniformly from (-2, 2), the range of Stan's random
-    /// initial values. After the first 75 warmup iterations, or half the
-    /// warmup if that's fewer, any chain whose log density is far below the
-    /// best chain's is moved to the best chain's position, and a warning is
-    /// logged if any chain's draws still end up far below the best's.
+    /// rarely leaves it. So unless [`SampleOpts::disperse_starts`] is
+    /// `false`, the chains don't all start from `init`: the first starts
+    /// where `k`, `m` and `sigma_obs` fit best with the rate adjustments held
+    /// at `init`'s, found with L-BFGS, and the others from `k` and `m` drawn
+    /// uniformly from (-2, 2), the range of Stan's random initial values.
+    /// Unless [`SampleOpts::rescue_chains`] is `false`, after the first 75
+    /// warmup iterations, or half the warmup if that's fewer, any chain whose
+    /// log density is far below the best chain's is moved to the best chain's
+    /// position, with a warning. Either way, a warning is logged if any
+    /// chain's draws end up far below the best's.
     ///
     /// With more than 1,000 parameters, or `beta` coefficients to integrate
     /// out, the sampler neither whitens nor integrates out `beta`, and warns:
@@ -203,22 +205,24 @@ impl Optimizer for NativeOptimizer {
             .collect::<Vec<_>>();
         let collapsed = Collapsed::new(data, &model);
         let whitening = Whitening::new(&model, &x0);
-        let start = match (&collapsed, &whitening) {
-            (Some(c), _) => c.start(&x0),
-            (None, Some(w)) => w.phi(&x0),
-            (None, None) => x0.clone(),
-        };
         // Chains on the collapsed density can settle in a much poorer mode
         // than the best, so they start from different points, all run to the
         // end of the first stage of warmup, then any far behind the best are
         // moved to it.
-        let rescue_at = if collapsed.is_some() {
+        let disperse = collapsed.is_some() && opts.disperse_starts.unwrap_or(true);
+        let rescue_at = if collapsed.is_some() && opts.rescue_chains.unwrap_or(true) {
             RESCUE_AT.min(settings.warmup / 2)
         } else {
             0
         };
+        let start = match (&collapsed, &whitening) {
+            (Some(c), _) if disperse => c.start(&x0),
+            (Some(c), _) => c.without_beta(&x0),
+            (None, Some(w)) => w.phi(&x0),
+            (None, None) => x0.clone(),
+        };
         let (collapsed_ref, whitening_ref) = (collapsed.as_ref(), whitening.as_ref());
-        let mut warmups = run_chains(chains, |chain| {
+        let begin = |chain: u32| {
             let mut model = model.clone();
             let mut collapsed = collapsed_ref.cloned();
             let mut theta = vec![0.0; x0.len()];
@@ -234,36 +238,16 @@ impl Optimizer for NativeOptimizer {
             };
             let mut rng = StdRng::seed_from_u64(seeds[chain as usize]);
             let mut start = start.clone();
-            if collapsed_ref.is_some() && chain > 0 {
+            if disperse && chain > 0 {
                 for i in [K, M] {
                     start[i] = rng.random_range(-2.0..2.0);
                 }
             }
             // `Error` isn't `Send`, so errors cross the thread boundary as strings.
-            let mut warmup =
-                nuts::start(potential, rng, &start, &settings).map_err(|e| e.to_string())?;
-            warmup
-                .run(rescue_at, &settings)
-                .map_err(|e| e.to_string())?;
-            Ok(warmup)
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>, String>>()
-        .map_err(Error::string)?;
-        if rescue_at > 0 {
-            let tail = RESCUE_TAIL.min(rescue_at as usize);
-            for chain in nuts::rescue(&mut warmups, tail, RESCUE_MARGIN) {
-                tracing::debug!(chain, "moved a chain far behind the best to its position");
-            }
-        }
-        let warmups: Vec<_> = warmups.into_iter().map(|w| Mutex::new(Some(w))).collect();
-        let chains = run_chains(chains, |chain| {
-            let warmup = warmups[chain as usize]
-                .lock()
-                .expect("not poisoned")
-                .take()
-                .expect("each chain runs once");
-            let mut chain_draws = warmup.finish(&settings).map_err(|e| e.to_string())?;
+            nuts::start(potential, rng, &start, &settings).map_err(|e| e.to_string())
+        };
+        // The draws of the full parameters, from those sampled.
+        let complete = |chain: u32, mut chain_draws: nuts::Chain| {
             if let Some(w) = whitening_ref {
                 let mut theta = vec![0.0; x0.len()];
                 for draw in chain_draws.draws.chunks_exact_mut(x0.len()) {
@@ -280,8 +264,47 @@ impl Optimizer for NativeOptimizer {
                     .flat_map(|draw| collapsed.complete(draw, &mut rng))
                     .collect();
             }
-            Ok(chain_draws)
-        })
+            chain_draws
+        };
+        let mut rescued_chains = 0;
+        let chains = if rescue_at > 0 {
+            let mut warmups = run_chains(chains, |chain| {
+                let mut warmup = begin(chain)?;
+                warmup
+                    .run(rescue_at, &settings)
+                    .map_err(|e| e.to_string())?;
+                Ok(warmup)
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(Error::string)?;
+            let tail = RESCUE_TAIL.min(rescue_at as usize);
+            for chain in nuts::rescue(&mut warmups, tail, RESCUE_MARGIN) {
+                rescued_chains += 1;
+                tracing::warn!(
+                    "moved chain {chain}, whose log density was more than {RESCUE_MARGIN:.0} \
+                     below the best chain's after {rescue_at} warmup iterations, to the best \
+                     chain's position; set rescue_chains to false to keep the chains independent"
+                );
+            }
+            let warmups: Vec<_> = warmups.into_iter().map(|w| Mutex::new(Some(w))).collect();
+            run_chains(chains, |chain| {
+                let warmup = warmups[chain as usize]
+                    .lock()
+                    .expect("not poisoned")
+                    .take()
+                    .expect("each chain runs once");
+                let chain_draws = warmup.finish(&settings).map_err(|e| e.to_string())?;
+                Ok(complete(chain, chain_draws))
+            })
+        } else {
+            // Each chain runs to the end at once, so where chains run one
+            // after another, as on WebAssembly, only one's state is held.
+            run_chains(chains, |chain| {
+                let chain_draws = begin(chain)?.finish(&settings).map_err(|e| e.to_string())?;
+                Ok(complete(chain, chain_draws))
+            })
+        }
         .into_iter()
         .collect::<Result<Vec<_>, String>>()
         .map_err(Error::string)?;
@@ -336,6 +359,7 @@ impl Optimizer for NativeOptimizer {
             beta: Vec::with_capacity(n_draws),
             divergences,
             max_treedepth_hits: max_depth_hits,
+            rescued_chains,
         };
         for draw in chains.iter().flat_map(|c| c.draws.chunks_exact(x0.len())) {
             let p = inputs.unpack(draw);
@@ -606,7 +630,7 @@ impl<'a> Collapsed<'a> {
     /// out of those.
     fn start(&self, x0: &[f64]) -> Vec<f64> {
         let log_sigma = DELTA + self.inputs.n_changepoints;
-        let mut start = [&x0[..log_sigma], &x0[x0.len() - 1..]].concat();
+        let mut start = self.without_beta(x0);
         let fitted = [K, M, log_sigma];
         let (mut density, mut x) = (self.clone(), start.clone());
         let mut grad = vec![0.0; x.len()];
@@ -633,6 +657,12 @@ impl<'a> Collapsed<'a> {
             ),
         }
         start
+    }
+
+    /// `x0`, a point of the full parameters, without `beta`.
+    fn without_beta(&self, x0: &[f64]) -> Vec<f64> {
+        let log_sigma = DELTA + self.inputs.n_changepoints;
+        [&x0[..log_sigma], &x0[x0.len() - 1..]].concat()
     }
 
     /// The parameters at `x = [k, m, delta, log(sigma_obs)]`.
@@ -2795,6 +2825,14 @@ mod test {
         for (chain, k) in draws.k.chunks(100).enumerate() {
             let mean = k.iter().sum::<f64>() / 100.0;
             assert!((mean - 6.0).abs() < 0.5, "chain {chain}'s mean k is {mean}");
+        }
+
+        // Started from `init`, none of the chains finds it.
+        let opts = opts.with_disperse_starts(false);
+        let draws = NativeOptimizer::new().sample(&init, &data, &opts).unwrap();
+        for (chain, k) in draws.k.chunks(100).enumerate() {
+            let mean = k.iter().sum::<f64>() / 100.0;
+            assert!((mean - 6.0).abs() > 1.0, "chain {chain}'s mean k is {mean}");
         }
     }
 

@@ -1418,7 +1418,8 @@ mod test_fit {
     /// out while sampling, so the chains mix: without that, about 95% of these
     /// draws hit the maximum tree depth. With this seed, one chain then settles
     /// in a poorer mode early in warmup, with a larger `sigma_obs`, and is
-    /// moved to the best chain, so all the chains agree.
+    /// moved to the best chain, so all the chains agree; unless chains aren't
+    /// moved.
     #[test]
     fn fit_mcmc_logistic() {
         let train = daily_univariate_ts();
@@ -1427,35 +1428,45 @@ mod test_fit {
             growth: GrowthType::Logistic,
             ..Default::default()
         };
-        let mut mcmc = Prophet::new(opts, NativeOptimizer::new());
         let sample_opts = SampleOpts {
             warmup: Some(150),
             samples: Some(50),
             seed: Some(1),
             ..Default::default()
         };
-        mcmc.fit_mcmc(train, sample_opts).unwrap();
-        let samples = mcmc.samples.as_ref().unwrap();
-        assert_eq!(samples.len(), 200);
-        assert!(
-            samples.max_treedepth_hits < 20,
-            "{} draws hit the maximum tree depth",
-            samples.max_treedepth_hits
-        );
-        let sigma: Vec<f64> = samples
-            .sigma_obs
-            .as_chunks::<50>()
-            .0
-            .iter()
-            .map(|chain| chain.iter().map(|s| **s).sum::<f64>() / 50.0)
-            .collect();
-        let (lo, hi) = (
-            sigma.iter().copied().nanmin(true),
-            sigma.iter().copied().nanmax(true),
-        );
+        // The lowest and highest of the chains' mean `sigma_obs`.
+        let sigma_range = |sample_opts| {
+            let mut mcmc = Prophet::new(opts.clone(), NativeOptimizer::new());
+            mcmc.fit_mcmc(train.clone(), sample_opts).unwrap();
+            let samples = mcmc.samples.unwrap();
+            assert_eq!(samples.len(), 200);
+            assert!(
+                samples.max_treedepth_hits < 20,
+                "{} draws hit the maximum tree depth",
+                samples.max_treedepth_hits
+            );
+            let sigma: Vec<f64> = samples
+                .sigma_obs
+                .as_chunks::<50>()
+                .0
+                .iter()
+                .map(|chain| chain.iter().map(|s| **s).sum::<f64>() / 50.0)
+                .collect();
+            (
+                sigma.iter().copied().nanmin(true),
+                sigma.iter().copied().nanmax(true),
+            )
+        };
+        let (lo, hi) = sigma_range(sample_opts.clone());
         assert!(
             hi < 1.1 * lo,
-            "the chains' mean sigma_obs differ: {sigma:?}"
+            "the chains' mean sigma_obs differ: {lo} to {hi}"
+        );
+        // Without moving it, the chain stays in the poorer mode.
+        let (lo, hi) = sigma_range(sample_opts.with_rescue_chains(false));
+        assert!(
+            hi > 1.1 * lo,
+            "the chains' mean sigma_obs agree: {lo} to {hi}"
         );
     }
 

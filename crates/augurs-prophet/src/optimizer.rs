@@ -266,6 +266,26 @@ pub struct SampleOpts {
     /// The maximum depth of each trajectory's tree, so each iteration takes
     /// at most `2^max_treedepth` steps. Defaults to 10.
     pub max_treedepth: Option<u32>,
+    /// Whether chains integrating out `beta`, as
+    /// [`NativeOptimizer`](crate::NativeOptimizer) does for a logistic trend
+    /// with only additive features, start from different points rather than
+    /// all from the initial values. Defaults to `true`.
+    ///
+    /// The first chain then starts where the trend fits best with the rate
+    /// adjustments held at their initial values, and the others from `k` and
+    /// `m` drawn uniformly from (-2, 2), as Stan's random initial values are.
+    /// Set it to `false` to start every chain from the initial values.
+    pub disperse_starts: Option<bool>,
+    /// Whether to move chains integrating out `beta` that are far behind the
+    /// best chain early in warmup to its position. Defaults to `true`.
+    ///
+    /// Each move logs a warning. A chain on that density can settle in a mode
+    /// much poorer than the best and rarely leave it, but the move also takes
+    /// chains out of any mode that holds much of the posterior's mass but has
+    /// a lower density than the best. Set it to `false` to keep the chains
+    /// independent; [`NativeOptimizer`](crate::NativeOptimizer) still warns
+    /// if a chain's draws end up far below the best chain's.
+    pub rescue_chains: Option<bool>,
 }
 
 setters!(OptimizeOpts {
@@ -292,6 +312,8 @@ setters!(SampleOpts {
     with_seed(seed: u64),
     with_adapt_delta(adapt_delta: f64),
     with_max_treedepth(max_treedepth: u32),
+    with_disperse_starts(disperse_starts: bool),
+    with_rescue_chains(rescue_chains: bool),
 });
 
 /// Draws from the posterior distribution of the parameters, from MCMC sampling.
@@ -319,6 +341,10 @@ pub struct Samples {
     /// sampler was inefficient.
     #[cfg_attr(feature = "serde", serde(default))]
     pub max_treedepth_hits: u32,
+    /// How many chains were far behind the best early in warmup, so were
+    /// moved to its position; see [`SampleOpts::rescue_chains`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rescued_chains: u32,
 }
 
 impl Samples {
