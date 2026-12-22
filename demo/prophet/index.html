@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Prophet in your browser · augurs</title>
+    <meta
+      name="description"
+      content="Fit Prophet forecasts with MAP or MCMC in your browser: augurs' Rust Prophet, compiled to WebAssembly."
+    />
+    <script>
+      // Apply a saved theme before the first paint.
+      try {
+        const theme = localStorage.getItem("augurs-theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+    <link rel="stylesheet" href="../dist/uPlot/uPlot.min.css" />
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <header class="hero">
+      <nav class="topnav" aria-label="Site">
+        <a class="brand" href="../">augurs</a>
+        <div class="navlinks">
+          <a href="../">All demos</a>
+          <a href="https://docs.augu.rs">Docs</a>
+          <a href="https://github.com/grafana/augurs">GitHub</a>
+          <div class="theme-toggle" role="group" aria-label="Colour theme">
+            <button type="button" data-theme-choice="auto" aria-pressed="true">Auto</button>
+            <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+            <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+          </div>
+        </div>
+      </nav>
+      <div class="hero-body">
+        <p class="eyebrow">augurs · Prophet</p>
+        <h1>Forecast with Prophet, right in your browser</h1>
+        <p class="lede">
+          Fit <a href="https://facebook.github.io/prophet/">Prophet</a> models with a quick point estimate
+          (MAP) or full Bayesian sampling (MCMC), and compare the two. Everything runs on this page: augurs'
+          Rust implementation of Prophet, compiled to WebAssembly, with no Stan, Python or server.
+        </p>
+        <ul class="badges">
+          <li>Rust → WebAssembly</li>
+          <li>MAP: L-BFGS or Newton</li>
+          <li>MCMC: No-U-Turn Sampler</li>
+          <li>Runs in Web Workers</li>
+        </ul>
+      </div>
+    </header>
+
+    <form id="controls" class="layout" autocomplete="off">
+      <div class="picker">
+        <section class="panel" aria-labelledby="dataset-title">
+          <h2 id="dataset-title">Dataset</h2>
+          <div id="datasets" class="datasets"></div>
+          <div id="synthetic-controls" class="extras" hidden>
+            <label class="field" for="noise">
+              <span>Noise <output name="noiseOut"></output></span>
+              <input id="noise" type="range" name="noise" min="0" max="5" step="0.1" value="1" />
+            </label>
+            <label class="field" for="seasonality">
+              <span>Seasonality <output name="seasonalityOut"></output></span>
+              <input id="seasonality" type="range" name="seasonality" min="0" max="3" step="0.1" value="1" />
+            </label>
+            <label class="field" for="changes">
+              <span>Trend changes <output name="changesOut"></output></span>
+              <input id="changes" type="range" name="changes" min="0" max="8" step="1" value="3" />
+            </label>
+            <label class="field" for="outliers">
+              <span>Outliers <output name="outliersOut"></output></span>
+              <input id="outliers" type="range" name="outliers" min="0" max="20" step="1" value="0" />
+            </label>
+            <label class="field" for="years">
+              <span>Length <output name="yearsOut"></output></span>
+              <input id="years" type="range" name="years" min="1" max="6" step="1" value="3" />
+            </label>
+            <button type="button" id="new-series" class="button">New series</button>
+          </div>
+          <div id="paste-controls" class="extras" hidden>
+            <label class="field">
+              <span>CSV with <code>ds</code> and <code>y</code> columns</span>
+              <textarea
+                name="paste"
+                rows="7"
+                spellcheck="false"
+                placeholder="ds,y&#10;2024-01-01,12.5&#10;2024-01-02,13.1&#10;…"
+              ></textarea>
+            </label>
+            <button type="button" id="use-paste" class="button">Use this data</button>
+            <p id="paste-error" class="error" role="alert" hidden></p>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="estimation-title">
+          <h2 id="estimation-title">Estimation</h2>
+          <div class="seg seg-3" role="radiogroup" aria-label="Estimation">
+            <label><input type="radio" name="mode" value="map" /><span>MAP</span></label>
+            <label><input type="radio" name="mode" value="mcmc" /><span>MCMC</span></label>
+            <label><input type="radio" name="mode" value="compare" checked /><span>Compare</span></label>
+          </div>
+          <label class="field" data-show="map">
+            <span>MAP optimizer</span>
+            <select name="algorithm">
+              <option value="lbfgs">L-BFGS (Prophet's default)</option>
+              <option value="newton">Newton</option>
+            </select>
+          </label>
+          <div class="field" data-show="mcmc">
+            <label for="mcmc-samples">MCMC samples <output name="mcmcSamplesOut"></output></label>
+            <input
+              id="mcmc-samples"
+              type="range"
+              name="mcmcSamples"
+              min="100"
+              max="1000"
+              step="50"
+              value="300"
+            />
+            <p class="hint">
+              4 chains, each with half the samples as warm-up, run one after another.
+              <button type="button" id="resample" class="link-button">Sample again</button>
+            </p>
+          </div>
+        </section>
+      </div>
+
+      <div class="settings">
+        <section class="panel" aria-labelledby="trend-title">
+          <h2 id="trend-title">Trend</h2>
+          <div class="seg seg-3" role="radiogroup" aria-label="Growth">
+            <label><input type="radio" name="growth" value="linear" checked /><span>Linear</span></label>
+            <label><input type="radio" name="growth" value="logistic" /><span>Logistic</span></label>
+            <label><input type="radio" name="growth" value="flat" /><span>Flat</span></label>
+          </div>
+          <div class="pair" data-show="logistic">
+            <label class="field"><span>Cap</span><input type="number" name="cap" step="any" /></label>
+            <label class="field"
+              ><span>Floor (optional)</span><input type="number" name="floor" step="any"
+            /></label>
+          </div>
+          <div data-show="changepoints">
+            <label class="field" for="cps">
+              <span>Changepoint prior scale <output name="cpsOut"></output></span>
+              <input id="cps" type="range" name="cps" min="-3" max="0" step="0.05" value="-1.30103" />
+            </label>
+            <label class="field" for="ncp">
+              <span>Potential changepoints <output name="ncpOut"></output></span>
+              <input id="ncp" type="range" name="ncp" min="0" max="50" step="1" value="25" />
+            </label>
+            <label class="field" for="cpr">
+              <span>Changepoint range <output name="cprOut"></output></span>
+              <input id="cpr" type="range" name="cpr" min="0.5" max="1" step="0.05" value="0.8" />
+            </label>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="seasonality-title">
+          <h2 id="seasonality-title">Seasonality</h2>
+          <div class="seg" role="radiogroup" aria-label="Seasonality mode">
+            <label
+              ><input type="radio" name="seasonalityMode" value="additive" checked /><span
+                >Additive</span
+              ></label
+            >
+            <label
+              ><input type="radio" name="seasonalityMode" value="multiplicative" /><span
+                >Multiplicative</span
+              ></label
+            >
+          </div>
+          <div class="seasonalities">
+            <span id="yearly-label">Yearly</span>
+            <div class="seg seg-sm" role="radiogroup" aria-labelledby="yearly-label">
+              <label><input type="radio" name="yearly" value="auto" checked /><span>Auto</span></label>
+              <label><input type="radio" name="yearly" value="on" /><span>On</span></label>
+              <label><input type="radio" name="yearly" value="off" /><span>Off</span></label>
+            </div>
+            <span id="weekly-label">Weekly</span>
+            <div class="seg seg-sm" role="radiogroup" aria-labelledby="weekly-label">
+              <label><input type="radio" name="weekly" value="auto" checked /><span>Auto</span></label>
+              <label><input type="radio" name="weekly" value="on" /><span>On</span></label>
+              <label><input type="radio" name="weekly" value="off" /><span>Off</span></label>
+            </div>
+            <span id="daily-label">Daily</span>
+            <div class="seg seg-sm" role="radiogroup" aria-labelledby="daily-label">
+              <label><input type="radio" name="daily" value="auto" checked /><span>Auto</span></label>
+              <label><input type="radio" name="daily" value="on" /><span>On</span></label>
+              <label><input type="radio" name="daily" value="off" /><span>Off</span></label>
+            </div>
+          </div>
+          <label class="check" data-show="holidays">
+            <input type="checkbox" name="holidays" checked />
+            <span>Playoff games and Super Bowls as holidays</span>
+          </label>
+        </section>
+
+        <section class="panel" aria-labelledby="forecast-settings-title">
+          <h2 id="forecast-settings-title">Forecast</h2>
+          <label class="field" for="horizon">
+            <span>Horizon <output name="horizonOut"></output></span>
+            <input id="horizon" type="range" name="horizon" min="1" max="730" step="1" value="365" />
+          </label>
+          <label class="field" for="intervalWidth">
+            <span>Interval width <output name="intervalWidthOut"></output></span>
+            <input
+              id="intervalWidth"
+              type="range"
+              name="intervalWidth"
+              min="0.5"
+              max="0.99"
+              step="0.01"
+              value="0.8"
+            />
+          </label>
+        </section>
+      </div>
+
+      <main class="results">
+        <div id="tiles" class="tiles" aria-live="polite">
+          <div class="tile" id="tile-data">
+            <span class="tile-label">Data</span>
+            <span class="tile-value" data-value>–</span>
+            <span class="tile-sub" data-sub></span>
+          </div>
+          <div class="tile" id="tile-map">
+            <span class="tile-label"
+              ><span class="key key-line" style="--key: var(--series-1)"></span
+              ><span data-label>MAP</span></span
+            >
+            <span class="tile-value" data-value>–</span>
+            <span class="tile-sub" data-sub></span>
+          </div>
+          <div class="tile" id="tile-mcmc">
+            <span class="tile-label"
+              ><span class="key key-line" style="--key: var(--series-2)"></span
+              ><span data-label>MCMC</span></span
+            >
+            <span class="tile-value" data-value>–</span>
+            <span class="tile-sub" data-sub></span>
+          </div>
+        </div>
+
+        <section class="card chart-card" id="forecast-card" aria-labelledby="forecast-title">
+          <header class="card-head">
+            <div>
+              <h2 id="forecast-title">Forecast</h2>
+              <p class="card-sub" id="forecast-sub"></p>
+            </div>
+            <div class="card-actions">
+              <label class="check check-sm"
+                ><input type="checkbox" id="show-changepoints" checked /><span>Changepoints</span></label
+              >
+              <button type="button" class="button button-sm" data-table-toggle aria-pressed="false">
+                Table
+              </button>
+              <button type="button" class="button button-sm" id="download">CSV</button>
+            </div>
+          </header>
+          <div class="legend" id="forecast-legend"></div>
+          <div class="chart" id="forecast-chart"><p class="placeholder">Loading data…</p></div>
+          <div class="table-wrap"></div>
+          <p class="hint">Drag across the chart to zoom in, double-click to see the whole series.</p>
+        </section>
+
+        <section class="card" aria-labelledby="components-title">
+          <header class="card-head">
+            <div>
+              <h2 id="components-title">Components</h2>
+              <p class="card-sub">
+                The forecast is the sum of these parts (or, in multiplicative mode, the trend times one plus
+                them). Only MCMC gives the seasonalities intervals.
+              </p>
+            </div>
+          </header>
+          <div class="legend" id="components-legend"></div>
+          <div class="components">
+            <figure class="chart-card wide" id="c-trend">
+              <figcaption>
+                <span>Trend</span
+                ><button type="button" class="button button-sm" data-table-toggle aria-pressed="false">
+                  Table
+                </button>
+              </figcaption>
+              <div class="chart"></div>
+              <div class="table-wrap"></div>
+            </figure>
+            <figure class="chart-card" id="c-yearly" hidden>
+              <figcaption>
+                <span>Yearly</span
+                ><button type="button" class="button button-sm" data-table-toggle aria-pressed="false">
+                  Table
+                </button>
+              </figcaption>
+              <div class="chart"></div>
+              <div class="table-wrap"></div>
+            </figure>
+            <figure class="chart-card" id="c-weekly" hidden>
+              <figcaption>
+                <span>Weekly</span
+                ><button type="button" class="button button-sm" data-table-toggle aria-pressed="false">
+                  Table
+                </button>
+              </figcaption>
+              <div class="chart"></div>
+              <div class="table-wrap"></div>
+            </figure>
+            <figure class="chart-card" id="c-daily" hidden>
+              <figcaption>
+                <span>Daily</span
+                ><button type="button" class="button button-sm" data-table-toggle aria-pressed="false">
+                  Table
+                </button>
+              </figcaption>
+              <div class="chart"></div>
+              <div class="table-wrap"></div>
+            </figure>
+            <figure class="chart-card" id="c-holidays" hidden>
+              <figcaption>
+                <span>Holidays</span
+                ><button type="button" class="button button-sm" data-table-toggle aria-pressed="false">
+                  Table
+                </button>
+              </figcaption>
+              <div class="chart"></div>
+              <div class="table-wrap"></div>
+            </figure>
+          </div>
+        </section>
+
+        <details class="card log-card" id="log-card">
+          <summary>Optimizer and sampler log <span class="count" id="log-count"></span></summary>
+          <pre id="log"></pre>
+        </details>
+      </main>
+    </form>
+
+    <div class="page-end">
+      <section class="card about" aria-labelledby="about-title">
+        <h2 id="about-title">MAP or MCMC?</h2>
+        <div class="about-grid">
+          <div>
+            <h3><span class="key key-line" style="--key: var(--series-1)"></span>MAP</h3>
+            <p>
+              Finds the single most probable set of parameters, as Prophet does by default, with L-BFGS or
+              Newton's method. It takes milliseconds. Its intervals only cover future changes in the trend and
+              the noise around it.
+            </p>
+          </div>
+          <div>
+            <h3><span class="key key-line" style="--key: var(--series-2)"></span>MCMC</h3>
+            <p>
+              Draws from the whole posterior with the No-U-Turn Sampler. The intervals then also cover what
+              the data leaves uncertain about the seasonalities and holidays, which get intervals of their
+              own. It takes longer: about a second for most of these series, but a logistic trend can take ten
+              seconds or more.
+            </p>
+          </div>
+          <div>
+            <h3>How it runs</h3>
+            <p>
+              augurs reimplements Prophet's model in Rust, with hand-written gradients and its own optimizers
+              and sampler. Here it's compiled to WebAssembly and runs in Web Workers, so the page stays
+              responsive while it samples. In Compare mode, MAP and MCMC run side by side in separate workers.
+            </p>
+          </div>
+        </div>
+        <p class="credits">
+          The example datasets come from
+          <a href="https://github.com/facebook/prophet/tree/v1.6.0/examples">Prophet's documentation</a>
+          (MIT licence, © Facebook, Inc. and its affiliates). Read more in the
+          <a href="https://docs.augu.rs">augurs docs</a> or on
+          <a href="https://github.com/grafana/augurs">GitHub</a>.
+        </p>
+      </section>
+    </div>
+  </body>
+</html>

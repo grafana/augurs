@@ -11,7 +11,8 @@
  *
  * The `@bsull/augurs-prophet-wasmstan` package provides an `optimizer` which
  * runs Stan compiled to WebAssembly instead, but it is deprecated, and will be
- * removed once the built-in optimizer supports sampling.
+ * removed in a future release. Unlike the built-in optimizer, it can't sample
+ * with MCMC (`mcmcSamples`).
  *
  * @param init - The initial parameters for the optimization.
  * @param data - JSON representation of the data for the optimization.
@@ -81,6 +82,22 @@ export interface ProphetHolidayOccurrence {
      * The end of the holiday, as a Unix timestamp in seconds.
      */
     end: TimestampSeconds;
+    /**
+     * Also include this many days before the occurrence, as a number
+     * that is zero or negative: `-1` includes the day before.
+     *
+     * Each day of the window gets its own effect, as in Prophet.
+     * Defaults to `0`.
+     */
+    lowerWindow?: number;
+    /**
+     * Also include this many days after the occurrence, as a number that
+     * is zero or positive: `1` includes the day after.
+     *
+     * Each day of the window gets its own effect, as in Prophet.
+     * Defaults to `0`.
+     */
+    upperWindow?: number;
 }
 
 /**
@@ -124,11 +141,23 @@ export interface ProphetOptimizeOptions {
      */
     tolParam?: number;
     /**
-     * Size of the history for LBFGS Hessian approximation. The value should
-     * be less than the dimensionality of the parameter space. 5-10 usually
-     * sufficient.
+     * Size of the history for the L-BFGS Hessian approximation. Stan\'s
+     * default is 5. The built-in optimizer uses 40 instead for a logistic
+     * trend with at least 10,000 points, where 5 is too few for L-BFGS to
+     * converge in a reasonable number of iterations.
      */
     historySize?: number;
+    /**
+     * Whether L-BFGS optimizes the changepoints\' rate adjustments `delta`
+     * as `u² - v²` rather than directly, as Stan does. Their Laplace prior\'s
+     * `|delta|` then becomes `u² + v²`, which is smooth where `|delta|` has
+     * a kink at 0, and the optimum is the same. Only the built-in optimizer
+     * uses this. It defaults to `true` for a logistic trend with at least
+     * 10,000 points, where splitting speeds L-BFGS up and keeps it from
+     * occasionally stopping far short of the optimum, and to `false`
+     * otherwise.
+     */
+    splitDelta?: boolean;
     /**
      * Total number of iterations.
      */
@@ -302,11 +331,7 @@ export interface ForecastIntervals {
 }
 
 /**
- * How to do parameter estimation.
- *
- * Note: for now, only MLE/MAP estimation is supported, i.e. there
- * is no support for MCMC sampling. This will be added in the future!
- * The enum will be marked as `non_exhaustive` until that point.
+ * How to do parameter estimation. For MCMC sampling, set `mcmcSamples`.
  */
 export type ProphetEstimationMode = "mle" | "map";
 
@@ -420,11 +445,19 @@ export interface ProphetOptions {
     /**
      * The proportion of the history to consider for potential changepoints.
      *
-     * Not used if `changepoints` is provided.
+     * Not used if `changepoints` or `changepointWindow` is provided.
      *
      * Defaults to `0.8` for the first 80% of the data.
      */
     changepointRange?: number;
+    /**
+     * The first and last timestamps, inclusive, between which to place
+     * potential changepoints, instead of the first `changepointRange` of
+     * the history.
+     *
+     * Not used if `changepoints` is provided.
+     */
+    changepointWindow?: [TimestampSeconds, TimestampSeconds];
     /**
      * How to fit yearly seasonality.
      *
@@ -475,14 +508,23 @@ export interface ProphetOptions {
      */
     changepointPriorScale?: number;
     /**
-     * How to perform parameter estimation.
-     *
-     * When [`EstimationMode::Mle`] or [`EstimationMode::Map`]
-     * are used then no MCMC samples are taken.
+     * How to perform parameter estimation, unless `mcmcSamples` is set.
      *
      * Defaults to [`EstimationMode::Mle`].
      */
     estimation?: ProphetEstimationMode;
+    /**
+     * If positive, fit the model with MCMC sampling instead of optimizing
+     * it, as Prophet does: 4 chains, each with `mcmcSamples / 2` warmup
+     * iterations and `mcmcSamples / 2` draws. Then the seasonalities,
+     * holidays and regressors get uncertainty intervals too.
+     *
+     * Only the built-in optimizer can sample. In WebAssembly the chains
+     * run one after another.
+     *
+     * Defaults to `0`.
+     */
+    mcmcSamples?: number;
     /**
      * The width of the uncertainty intervals.
      *
@@ -518,7 +560,7 @@ export interface ProphetOptions {
      * components model, unless overridden in each individual
      * holiday\'s input.
      *
-     * Defaults to `100.0`.
+     * Defaults to `10.0`, as in Prophet.
      */
     holidaysPriorScale?: number;
     /**
@@ -848,6 +890,8 @@ export class Prophet {
     addSeasonality(name: string, seasonality: ProphetSeasonality): void;
     /**
      * Fit the model to some training data.
+     *
+     * With `mcmcSamples`, this samples with MCMC, and `opts` is unused.
      */
     fit(data: ProphetTrainingData, opts?: ProphetOptimizeOptions | null): void;
     /**
