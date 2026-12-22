@@ -96,6 +96,22 @@ describe('Prophet', () => {
     weekly.upper.forEach((u, i) => expect(u).toBeGreaterThan(weekly.lower[i]));
   });
 
+  it('takes sampling options with MCMC', () => {
+    const n = 120;
+    const dailyDs = Array.from({ length: n }, (_, i) => START_TIMESTAMP + i * 86400);
+    const dailyY = dailyDs.map((_, i) => 10 + 0.05 * i + Math.sin((2 * Math.PI * i) / 7));
+    const fit = (opts: object) => {
+      const model = new Prophet({ mcmcSamples: 100 });
+      model.fit({ ds: dailyDs, y: dailyY }, opts);
+      return model.predict().yhat.point;
+    };
+    // A seed makes the draws, and so the point forecast, reproducible.
+    const a = fit({ seed: 1, chains: 2, rescueChains: false, disperseStarts: false });
+    expect(fit({ seed: 1, chains: 2, rescueChains: false, disperseStarts: false })).toEqual(a);
+    expect(fit({ seed: 2, chains: 2, rescueChains: false, disperseStarts: false })).not.toEqual(a);
+    expect(() => fit({ seed: 'one' })).toThrow(/invalid type/);
+  });
+
   it("can't sample with a custom optimizer", () => {
     const prophet = new Prophet({ optimizer, mcmcSamples: 100 });
     expect(() => prophet.fit({ ds, y })).toThrow(/does not support MCMC/);
