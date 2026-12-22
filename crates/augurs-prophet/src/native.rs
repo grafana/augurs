@@ -546,11 +546,18 @@ impl Whitening {
 #[derive(Debug, Clone)]
 struct Collapsed<'a> {
     inputs: Inputs<'a>,
-    /// The additive features that aren't all zero, as `(k, column)`.
-    additive: Vec<(usize, Vec<f64>)>,
-    /// `B = W V`, column-major, with a row for each of `additive`.
+    /// The index of each additive feature that isn't all zero: the columns
+    /// of `X`.
+    features: Vec<usize>,
+    /// With `X W = Q R` and `R = U S V'`, the columns of `P = Q U`, which are
+    /// orthonormal, so `X W = P S V'`. Only `P`'s first `n` rows: the rest
+    /// pad `X W`.
+    p: Vec<Vec<f64>>,
+    /// `S`: the singular values of `X W`.
+    s: Vec<f64>,
+    /// `B = W V`, column-major, with a row for each of `features`.
     b: Vec<f64>,
-    /// The eigenvalues of `W X'X W`: the squares of `X W`'s singular values.
+    /// The eigenvalues of `W X'X W`: the squares of `S`.
     lambda: Vec<f64>,
     /// Scratch space: the residuals `y - trend`, then `y - trend - X beta_hat`.
     resid: Vec<f64>,
@@ -599,22 +606,29 @@ impl<'a> Collapsed<'a> {
         // `X W` and its `R` have the same singular values and right singular
         // vectors. Forming `W X'X W` instead would square its condition
         // number, and could round away directions that the data identify.
-        let r = xw.qr().r();
+        let qr = xw.qr();
+        let r = qr.r();
         // The SVD doesn't end on a matrix that isn't finite, which `X W` can
         // give, or its QR decomposition if it overflows: leave that to the
         // joint density, which reports it.
         if !r.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let svd = nalgebra::SVD::new_unordered(r, false, true);
+        let svd = nalgebra::SVD::new_unordered(r, true, true);
+        let u = svd.u.expect("U is computed");
         let v_t = svd.v_t.expect("V is computed");
+        let pm = qr.q() * u;
         Some(Self {
             inputs: inputs.clone(),
             b: (0..q * q)
                 .map(|ji| w[ji % q] * v_t[(ji / q, ji % q)])
                 .collect(),
             lambda: svd.singular_values.iter().map(|s| s * s).collect(),
-            additive,
+            s: svd.singular_values.iter().copied().collect(),
+            p: (0..q)
+                .map(|j| pm.column(j).rows(0, n).iter().copied().collect())
+                .collect(),
+            features: additive.into_iter().map(|(k, _)| k).collect(),
             resid: vec![0.0; n],
             dtrend: vec![0.0; n],
         })
@@ -692,19 +706,20 @@ impl<'a> Collapsed<'a> {
                 self.dtrend[i] = inputs.cap[i] * s * (1.0 - s);
             }
         }
-        let q = self.additive.len();
-        let xr: Vec<f64> = self
-            .additive
+        // c = (S^2 + sigma^2)^-1 S P' resid. Projecting onto `P`, which is
+        // orthonormal, rather than forming `X' resid` and rotating it, keeps
+        // the rounding in `X`'s scale out of the directions the data can't
+        // identify, where the denominator would amplify it.
+        let c = self
+            .p
             .iter()
-            .map(|(_, column)| dot_lanes(column, &self.resid))
-            .collect();
-        let c = (0..q)
-            .map(|j| dot_lanes(&self.b[j * q..(j + 1) * q], &xr) / (self.lambda[j] + sigma2))
+            .zip(&self.s)
+            .map(|(p, s)| s * dot_lanes(p, &self.resid) / (s * s + sigma2))
             .collect();
         (c, seg)
     }
 
-    /// `B c`: the coefficient of each of `additive`, for `c` in the
+    /// `B c`: the coefficient of each of `features`, for `c` in the
     /// coordinates of `B`.
     fn beta(&self, c: &[f64]) -> Vec<f64> {
         let q = c.len();
@@ -721,12 +736,13 @@ impl<'a> Collapsed<'a> {
         let p = self.unpack(x);
         let sigma2 = (2.0 * p.log_sigma).exp();
         let (c, seg) = self.conditional_mean(&p, sigma2);
-        let beta_hat = self.beta(&c);
         let inputs = &self.inputs;
+        // At beta_hat = B c: X beta_hat = P S c, and beta_hat's prior term
+        // is |W^-1 B c|^2 / 2 = |c|^2 / 2, since W^-1 B = V is orthogonal.
         let mut prior_beta = 0.0;
-        for ((k, column), beta) in self.additive.iter().zip(&beta_hat) {
-            axpy(-beta, column, &mut self.resid);
-            prior_beta += 0.5 * beta * beta * inputs.beta_precision[*k];
+        for ((p, s), c) in self.p.iter().zip(&self.s).zip(&c) {
+            axpy(-s * c, p, &mut self.resid);
+            prior_beta += 0.5 * c * c;
         }
         let rss = dot_lanes(&self.resid, &self.resid);
 
@@ -791,8 +807,8 @@ impl<'a> Collapsed<'a> {
             .iter()
             .map(|prec| rng.sample(normal) / prec.sqrt())
             .collect();
-        for ((k, _), b) in self.additive.iter().zip(self.beta(&z)) {
-            beta[*k] = b;
+        for (&k, b) in self.features.iter().zip(self.beta(&z)) {
+            beta[k] = b;
         }
         let trend = DELTA + self.inputs.n_changepoints;
         let mut draw = Vec::with_capacity(self.inputs.n_params());
@@ -2874,6 +2890,57 @@ mod test {
             })
             .sum();
         assert!((variance * 257.0 - 1.0).abs() < 1e-6, "{variance}");
+    }
+
+    /// With two equal columns, `(beta_1 - beta_2) / sqrt(2)` is standard
+    /// normal given every other parameter: the data can't tell the two
+    /// coefficients apart, so only the prior speaks to their difference.
+    /// That has to hold whatever the columns' scale, even with a small
+    /// `sigma_obs`, which amplifies rounding along that direction.
+    #[test]
+    fn collapsed_keeps_the_prior_on_unidentified_directions() {
+        for (scale, shape) in [(1.0, [1.0; 3]), (1e12, [1.0; 3]), (1e12, [0.3, -1.1, 0.7])] {
+            let x: Vec<f64> = shape.iter().flat_map(|v| [v * scale; 2]).collect();
+            let data = Data {
+                T: 3,
+                y: vec![1.0; 3],
+                t: vec![0.0, 0.5, 1.0],
+                cap: vec![1.0; 3],
+                S: 1,
+                t_change: vec![0.5],
+                trend_indicator: TrendIndicator::Logistic,
+                K: 2,
+                s_a: vec![1; 2],
+                s_m: vec![0; 2],
+                X: x,
+                sigmas: vec![pf(1.0); 2],
+                tau: pf(0.05),
+            };
+            let model = Model::new(&data, true).unwrap();
+            let mut collapsed = Collapsed::new(&data, &model).unwrap();
+            // k, m, delta and log(sigma_obs).
+            let point = [1.0, 0.5, 0.0, 1e-4_f64.ln()];
+            let mut rng = StdRng::seed_from_u64(1);
+            let n_draws = 2000;
+            let z: Vec<f64> = (0..n_draws)
+                .map(|_| {
+                    let draw = collapsed.complete(&point, &mut rng);
+                    (draw[3] - draw[4]) / 2.0_f64.sqrt()
+                })
+                .collect();
+            let mean = z.iter().sum::<f64>() / n_draws as f64;
+            let sd =
+                (z.iter().map(|z| (z - mean).powi(2)).sum::<f64>() / (n_draws - 1) as f64).sqrt();
+            // About 5 standard errors.
+            assert!(
+                mean.abs() < 0.12,
+                "scale {scale}, shape {shape:?}: mean {mean}"
+            );
+            assert!(
+                (sd - 1.0).abs() < 0.08,
+                "scale {scale}, shape {shape:?}: sd {sd}"
+            );
+        }
     }
 
     /// With more parameters than the sampler sets up dense matrices for, it
