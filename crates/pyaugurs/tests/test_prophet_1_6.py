@@ -26,6 +26,27 @@ def test_changepoint_window_matches_prophet():
     assert_matches(native, stan, ["yhat", "trend", "weekly", "yearly"], atol=0.01)
 
 
+def test_changepoint_window_ties_match_prophet():
+    # Six dates in the window and 2 changepoints put the first at index 2.5,
+    # which Prophet rounds to even: Jan 23, not Jan 24.
+    ds = pd.date_range("2020-01-01", "2020-02-15", freq="D")
+    t = np.arange(len(ds), dtype=float)
+    kink = 22  # Jan 23
+    df = pd.DataFrame({"ds": ds, "y": np.where(t < kink, t, kink + 3 * (t - kink))})
+    opts = {
+        "changepoint_range": ("2020-01-21", "2020-01-26"),
+        "n_changepoints": 2,
+        "changepoint_prior_scale": 10.0,
+        "yearly_seasonality": False,
+        "weekly_seasonality": False,
+        "daily_seasonality": False,
+        "uncertainty_samples": 0,
+    }
+    stan = prophet.Prophet(**opts).fit(df).predict(df[["ds"]])
+    native = Prophet(**opts).fit(df).predict(df[["ds"]])
+    assert_matches(native, stan, ["yhat", "trend"], atol=0.05)
+
+
 @pytest.mark.parametrize(
     "window, match",
     [

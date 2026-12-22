@@ -848,6 +848,22 @@ mod test_trend {
     }
 
     #[test]
+    fn get_changepoints_rounds_half_to_even() {
+        // Six dates in the window and 2 changepoints put the first at index
+        // 2.5. Prophet's NumPy rounds it to 2, not 3.
+        let (data, _) = train_test_split(daily_univariate_ts(), 0.5);
+        let (start, end) = (data.ds[20], data.ds[25]);
+        let opts = ProphetOptions {
+            changepoint_window: Some((start, end)),
+            n_changepoints: 2,
+            ..ProphetOptions::default()
+        };
+        let mut prophet = Prophet::new(opts, MockOptimizer::new());
+        prophet.preprocess(data.clone()).unwrap();
+        assert_eq!(prophet.changepoints, Some(vec![data.ds[22], data.ds[25]]));
+    }
+
+    #[test]
     fn yearly_order_capped_by_spacing() {
         // Four years of monthly data: the closest dates are 28 days apart,
         // so at most 365.25 / 56 = 6 yearly harmonics are identifiable.

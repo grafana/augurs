@@ -698,6 +698,11 @@ def make_future_dataframe(dates, dataframe, periods, freq="D", include_history=T
                 raise Exception("Unable to infer `freq`")
         future = date_pd.date_range(start=last, periods=periods + 1, freq=freq)
         future = future[future > last][:periods].to_numpy()
+    if len(future) and (future != future.astype("datetime64[s]")).any():
+        raise ValueError(
+            f"freq={freq!r} gives dates with a fraction of a second: "
+            "augurs' Prophet works in whole seconds"
+        )
     ds = np.concatenate((dates, future)) if include_history else future
     if pd is None:
         return {"ds": ds.astype("datetime64[s]")}
@@ -1796,6 +1801,9 @@ fn optional_column(df: &Bound<'_, PyAny>, name: &str) -> PyResult<Option<Vec<f64
     }
 }
 
+const SUBSECOND: &str =
+    "found a timestamp with a fraction of a second: augurs' Prophet works in whole seconds";
+
 /// Timestamps in seconds, from `datetime64` values or integer seconds.
 fn timestamps(values: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
     let mut array = values
@@ -1808,9 +1816,12 @@ fn timestamps(values: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
             if numpy.call_method1("isnat", (&array,))?.call_method0("any")?.extract()? {
                 return Err(PyValueError::new_err("found a missing (NaT) timestamp"));
             }
-            array = array
-                .call_method1("astype", ("datetime64[s]",))?
-                .call_method1("astype", ("int64",))?
+            // augurs keeps whole seconds: refuse a fraction rather than drop it.
+            let seconds = array.call_method1("astype", ("datetime64[s]",))?;
+            if array.call_method1("__ne__", (&seconds,))?.call_method0("any")?.extract()? {
+                return Err(PyValueError::new_err(SUBSECOND));
+            }
+            array = seconds.call_method1("astype", ("int64",))?
         }
         "i" | "u" => {}
         _ => {

@@ -182,3 +182,21 @@ def test_make_future_dataframe_errors():
     assert loaded.history_dates is None
     with pytest.raises(RuntimeError, match="loaded without its history"):
         loaded.make_future_dataframe(3)
+
+
+def test_subsecond_dates_are_refused():
+    # augurs works in whole seconds, so a fraction would be dropped, moving
+    # the forecast to another date: refuse it instead.
+    n = 60
+    df = pd.DataFrame({"ds": pd.date_range("2024-01-01", periods=n, freq="s"), "y": 0.1 * np.arange(n)})
+    model = Prophet(uncertainty_samples=0).fit(df)
+    with pytest.raises(ValueError, match="fraction of a second"):
+        model.make_future_dataframe(periods=4, freq="250ms", include_history=False)
+    future = pd.DataFrame({"ds": df["ds"].iloc[-1] + pd.to_timedelta([250, 500], unit="ms")})
+    with pytest.raises(ValueError, match="fraction of a second"):
+        model.predict(future)
+    with pytest.raises(ValueError, match="fraction of a second"):
+        Prophet().fit(df.assign(ds=df["ds"] + pd.Timedelta(milliseconds=1)))
+    # Whole seconds at a finer resolution are fine.
+    ok = model.make_future_dataframe(periods=4, freq="2s", include_history=False)
+    assert len(model.predict(ok)) == 4
