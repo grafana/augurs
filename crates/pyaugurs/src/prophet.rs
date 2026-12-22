@@ -52,7 +52,17 @@ use augurs_prophet::{
 ///                      The default is 1e7.
 /// :param tol_param: convergence tolerance on changes in the parameters. The default is 1e-8.
 /// :param history_size: the number of updates used to approximate the Hessian.
-///                      The default is 5.
+///                      The default is Stan's, 5, except for a logistic trend
+///                      with at least 10,000 points, where it is 40: 5 is too
+///                      few there for L-BFGS to converge in a reasonable
+///                      number of iterations.
+/// :param split_delta: whether L-BFGS optimizes the changepoints' rate
+///                     adjustments `delta` as `u**2 - v**2`, which removes
+///                     the kink in their prior at 0 without changing the
+///                     optimum. The default is `True` for a logistic trend
+///                     with at least 10,000 points, where splitting speeds
+///                     L-BFGS up and keeps it from occasionally stopping far
+///                     short of the optimum, and `False` otherwise.
 /// :param jacobian: whether to include the Jacobian adjustment for the
 ///                  log-transformed `sigma_obs`, which finds the MAP rather
 ///                  than the MLE. The default is `False`, as in Python Prophet.
@@ -220,7 +230,7 @@ fn sample(
 }
 
 /// Warn, as CmdStanPy does, of divergences and of draws that hit the
-/// maximum tree depth.
+/// maximum tree depth, and of chains moved to the best.
 fn warn_of_problems(py: Python<'_>, samples: &Samples) -> PyResult<()> {
     let n = samples.len();
     let mut warnings = Vec::new();
@@ -234,6 +244,16 @@ fn warn_of_problems(py: Python<'_>, samples: &Samples) -> PyResult<()> {
         warnings.push(format!(
             "{} of {n} draws hit the maximum tree depth. Increasing max_treedepth may help.",
             samples.max_treedepth_hits
+        ));
+    }
+    if samples.rescued_chains > 0 {
+        let chains = match samples.rescued_chains {
+            1 => "1 chain was".to_string(),
+            n => format!("{n} chains were"),
+        };
+        warnings.push(format!(
+            "{chains} far behind the best early in warmup, so moved to its position. \
+             Pass rescue_chains=False to keep the chains independent."
         ));
     }
     if !warnings.is_empty() {
@@ -297,6 +317,7 @@ fn optimize_opts(func: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Opt
             "tol_rel_grad" => opts.tol_rel_grad = Some(value.extract()?),
             "tol_param" => opts.tol_param = Some(value.extract()?),
             "history_size" => opts.history_size = Some(value.extract()?),
+            "split_delta" => opts.split_delta = Some(value.extract()?),
             "jacobian" => opts.jacobian = Some(value.extract()?),
             _ => {
                 return Err(PyTypeError::new_err(format!(
@@ -312,8 +333,8 @@ fn optimize_opts(func: &str, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Opt
 type Kwargs<'py> = Vec<(String, Bound<'py, PyAny>)>;
 
 /// Read the sampling options of CmdStanPy's `sample` that augurs supports,
-/// dropping those that only affect how CmdStanPy runs, and returning the
-/// others. `samples` is Prophet's `mcmc_samples`: as in Prophet, half are
+/// and augurs's own, dropping those that only affect how CmdStanPy runs,
+/// and returning the others. `samples` is Prophet's `mcmc_samples`: as in Prophet, half are
 /// warmup and half are draws, in each of 4 chains.
 fn sample_opts<'py>(
     samples: u32,
@@ -335,6 +356,8 @@ fn sample_opts<'py>(
             "seed" => opts.seed = Some(value.extract()?),
             "adapt_delta" => opts.adapt_delta = Some(value.extract()?),
             "max_treedepth" => opts.max_treedepth = Some(value.extract()?),
+            "disperse_starts" => opts.disperse_starts = Some(value.extract()?),
+            "rescue_chains" => opts.rescue_chains = Some(value.extract()?),
             // Prophet sets `iter_sampling` from `samples`, replacing any given.
             "iter_sampling" => {}
             k if CMDSTANPY_ONLY_OPTIONS.contains(&k)
@@ -388,7 +411,10 @@ const CMDSTANPY_ONLY_SAMPLE_OPTIONS: [&str; 5] = [
 ///
 /// It fits like Prophet's CmdStanPy backend: Newton for fewer than 100
 /// points, otherwise L-BFGS, with `iter=10000`, falling back to Newton if
-/// L-BFGS fails and `newton_fallback` is set. Keyword arguments to
+/// L-BFGS fails and `newton_fallback` is set. The exception is a logistic
+/// trend with at least 10,000 points, where L-BFGS keeps a longer history
+/// than Stan's and splits the changepoints' rate adjustments, unless
+/// `history_size` and `split_delta` say otherwise. Keyword arguments to
 /// `Prophet.fit` are those of `optimize_prophet`, plus `init` (custom
 /// initial values, used where they're valid) and `inits` (initial values
 /// used as given). CmdStanPy's options that don't change the estimate,
@@ -512,12 +538,22 @@ impl ProphetBackend {
     /// Sample the Prophet model's parameters with MCMC, as Prophet's Stan
     /// backends do when `mcmc_samples` is set. Like the CmdStanPy backend,
     /// this runs 4 chains of `samples // 2` warmup and `samples // 2`
-    /// sampling iterations, all starting from `stan_init`.
+    /// sampling iterations, starting from `inits` or `init` if given and
+    /// otherwise from `stan_init`.
+    ///
+    /// Except that for a logistic trend with only additive features, whose
+    /// chains can settle in modes much poorer than the best, it starts them
+    /// from different points without `inits` or `init`, unless
+    /// `disperse_starts=False`: the first where the trend fits best, and the
+    /// others from random `k` and `m`. And unless `rescue_chains=False`, it
+    /// moves any chain far behind the best early in warmup to the best's
+    /// position, with a warning on the `augurs` logger.
     ///
     /// It takes CmdStanPy's `chains`, `iter_warmup`, `seed`, `adapt_delta`,
-    /// `max_treedepth`, `inits` and `init` options. Options that only affect
-    /// how CmdStanPy runs or what it writes, such as `show_progress` and
-    /// `parallel_chains`, are ignored; chains always run in parallel.
+    /// `max_treedepth`, `inits` and `init` options, and `disperse_starts`
+    /// and `rescue_chains`. Options that only affect how CmdStanPy runs or
+    /// what it writes, such as `show_progress` and `parallel_chains`, are
+    /// ignored; chains always run in parallel.
     ///
     /// :return: `k`, `m` and `sigma_obs` with a value per draw, and `delta`
     ///          and `beta` with a row per draw, like the CmdStanPy backend's.
@@ -532,7 +568,7 @@ impl ProphetBackend {
         samples: u32,
         kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (opts, rest) = sample_opts(samples, kwargs)?;
+        let (mut opts, rest) = sample_opts(samples, kwargs)?;
         let (mut inits, mut custom) = (None, None);
         for (key, value) in rest {
             match key.as_str() {
@@ -544,6 +580,10 @@ impl ProphetBackend {
                     )))
                 }
             }
+        }
+        // Initial values given start every chain.
+        if inits.is_some() || custom.is_some() {
+            opts.disperse_starts.get_or_insert(false);
         }
         let init = match (inits, custom) {
             (Some(inits), _) => inits,
@@ -1034,9 +1074,10 @@ impl Prophet {
     ///              than 100 points and otherwise L-BFGS, `iter=10000`, and
     ///              Newton again if L-BFGS fails; or with
     ///              `mcmc_samples`, sampling options, as in Prophet: `chains`,
-    ///              `iter_warmup`, `seed`, `adapt_delta` and `max_treedepth`;
-    ///              CmdStanPy's run options, such as `show_progress`, are
-    ///              ignored.
+    ///              `iter_warmup`, `seed`, `adapt_delta` and `max_treedepth`,
+    ///              and `disperse_starts` and `rescue_chains`, as for
+    ///              `ProphetBackend.sampling`; CmdStanPy's run options, such
+    ///              as `show_progress`, are ignored.
     /// :return: the model.
     /// :raises RuntimeError: if the optimization or sampling fails.
     #[pyo3(signature = (df, **opts))]

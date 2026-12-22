@@ -590,29 +590,45 @@ impl<O> Prophet<O> {
     ///
     /// Note: this computes the transpose of the function in the Python
     /// code for simplicity, since we need it in a columnar format anyway.
+    ///
+    /// Rather than computing `sin(k * x)` and `cos(k * x)` for each order `k`,
+    /// this computes `sin(x)` and `cos(x)` once per date and gets the higher
+    /// orders from the angle addition formulas. If the period is a whole
+    /// number of seconds, as the built-in ones are, each date is first
+    /// reduced to its position within the period exactly, so `sin` and `cos`
+    /// only see angles below `2 * pi`: that's faster, and more accurate than
+    /// Python's `k * x`, which for dates decades from the epoch has already
+    /// lost about `k * 1e-11` to rounding.
     pub(super) fn fourier_series(
         dates: &[TimestampSeconds],
         period: PositiveFloat,
         order: NonZeroU32,
     ) -> Vec<Vec<f64>> {
         let order = order.get() as usize;
-        // Convert seconds to days.
-        let t = dates.iter().copied().map(|ds| ds as f64 / 3600.0 / 24.0);
-        // Convert to radians.
-        let x_t = t.map(|x| x * std::f64::consts::PI * 2.0).collect_vec();
-        // Preallocate space for the fourier components.
+        let period_secs = *period * 86400.0;
+        let whole_secs = (period_secs.fract() == 0.0 && period_secs < 2f64.powi(53))
+            .then_some(period_secs as i64);
+        // The angle in radians.
+        let angle = |ds: TimestampSeconds| match whole_secs {
+            Some(secs) => ds.rem_euclid(secs) as f64 / period_secs * std::f64::consts::TAU,
+            // Convert seconds to days, then to radians.
+            None => ds as f64 / 3600.0 / 24.0 * std::f64::consts::PI * 2.0 / *period,
+        };
+        let (sin_x, cos_x): (Vec<f64>, Vec<f64>) =
+            dates.iter().map(|&ds| angle(ds).sin_cos()).unzip();
         let mut fourier_components = Vec::with_capacity(2 * order);
-        for i in 0..order {
-            let (f1, f2) = x_t
-                .iter()
-                .map(|x| {
-                    let angle = x * (i as f64 + 1.0) / *period;
-                    (angle.sin(), angle.cos())
-                })
-                .unzip();
-            fourier_components.push(f1);
-            fourier_components.push(f2);
+        for _ in 1..order {
+            let (sin, cos) = match fourier_components.as_slice() {
+                [.., sin, cos] => (sin, cos),
+                _ => (&sin_x, &cos_x),
+            };
+            let rows = || sin.iter().zip(cos).zip(&sin_x).zip(&cos_x);
+            let next_sin = rows().map(|(((s, c), s1), c1)| s * c1 + c * s1).collect();
+            let next_cos = rows().map(|(((s, c), s1), c1)| c * c1 - s * s1).collect();
+            fourier_components.push(next_sin);
+            fourier_components.push(next_cos);
         }
+        fourier_components.splice(0..0, [sin_x, cos_x]);
         fourier_components
     }
 

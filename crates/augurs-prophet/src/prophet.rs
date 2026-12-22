@@ -956,6 +956,56 @@ mod test_seasonal {
         }
     }
 
+    /// The features are accurate for high orders and dates far from the
+    /// epoch, whether or not the period is a whole number of seconds.
+    #[test]
+    fn fourier_series_accuracy() {
+        use std::f64::consts::TAU;
+        let ds: Vec<TimestampSeconds> = (0..90 * 288).map(|i| 1_700_000_000 + i * 300).collect();
+        let order = 50;
+        let max_angle = *ds.last().unwrap() as f64 / 86400.0 * TAU;
+        // With a whole number of seconds per period the angle is reduced
+        // exactly, so order `k` is accurate to about `k` ulps. Otherwise it
+        // inherits `k` times the rounding error of the unreduced angle,
+        // as computing it directly would.
+        /// The exact angle of order `k` at a date.
+        type Angle = fn(i64, TimestampSeconds) -> f64;
+        let cases: [(f64, Angle, f64); 2] = [
+            (
+                1.0,
+                |k, ds| TAU * (k * ds).rem_euclid(86400) as f64 / 86400.0,
+                8.0 * f64::EPSILON,
+            ),
+            (
+                1.0 / 7.0,
+                |k, ds| (ds as f64 / 86400.0 * 7.0 * TAU) * k as f64,
+                8.0 * f64::EPSILON * 7.0 * max_angle,
+            ),
+        ];
+        for (period, angle, tolerance) in cases {
+            let mat = Prophet::<()>::fourier_series(
+                &ds,
+                period.try_into().unwrap(),
+                order.try_into().unwrap(),
+            );
+            for (k, pair) in mat.chunks(2).enumerate() {
+                let k = k as i64 + 1;
+                let tolerance = k as f64 * tolerance;
+                for (i, &ds) in ds.iter().enumerate() {
+                    let angle = angle(k, ds);
+                    assert!(
+                        (pair[0][i] - angle.sin()).abs() < tolerance,
+                        "period {period}, sin, order {k}, {i}"
+                    );
+                    assert!(
+                        (pair[1][i] - angle.cos()).abs() < tolerance,
+                        "period {period}, cos, order {k}, {i}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn fourier_series_yearly() {
         let data = daily_univariate_ts();
@@ -1152,11 +1202,18 @@ mod test_custom_seasonal {
             })
             .collect_vec();
         // Check that each of the condition features is zero everywhere except
-        // where the condition column is true.
-        for (_, condition_feature) in condition_features {
+        // where the condition column is true. (Sines can be zero there too,
+        // at the start of each period.)
+        for (name, condition_feature) in condition_features {
             assert_eq!(condition_col.len(), condition_feature.len());
+            let is_cos = matches!(name, FeatureName::Seasonality { _id, .. } if _id % 2 == 0);
             for (cond, f) in condition_col.iter().zip(condition_feature) {
-                assert_eq!(*f != 0.0, *cond);
+                if !cond {
+                    assert_eq!(*f, 0.0);
+                } else if is_cos {
+                    // Cosines are never exactly zero at these dates.
+                    assert_ne!(*f, 0.0);
+                }
             }
         }
     }
@@ -1212,7 +1269,8 @@ mod test_fit {
         optimizer::{mock_optimizer::MockOptimizer, InitialParams},
         testdata::{daily_univariate_ts, train_test_splitn},
         Error, FeaturePrediction, GrowthType, NativeOptimizer, PredictionData, Prophet,
-        ProphetOptions, Regressor, SampleOpts, TimestampSeconds, TrainingData, TrendIndicator,
+        ProphetOptions, Regressor, SampleOpts, SeasonalityOption, TimestampSeconds, TrainingData,
+        TrendIndicator,
     };
     use itertools::izip;
     use std::collections::HashMap;
@@ -1325,7 +1383,16 @@ mod test_fit {
             ..Default::default()
         };
         mcmc.fit_mcmc(train.clone(), sample_opts).unwrap();
-        assert_eq!(mcmc.samples.as_ref().unwrap().len(), 400);
+        let samples = mcmc.samples.as_ref().unwrap();
+        assert_eq!(samples.len(), 400);
+        // The yearly seasonality and the trend's offset are strongly
+        // correlated in this series. Without whitening, about half of these
+        // draws hit the maximum tree depth; with it, none do.
+        assert!(
+            samples.max_treedepth_hits < 20,
+            "{} draws hit the maximum tree depth",
+            samples.max_treedepth_hits
+        );
 
         let data = PredictionData::new(train.ds.iter().chain(&test.ds).copied().collect());
         let expected = map.predict(data.clone()).unwrap();
@@ -1361,6 +1428,85 @@ mod test_fit {
             &prophet.predict(None).unwrap().yhat.point,
             &vec![5.0; train.len()],
         );
+    }
+
+    /// With a logistic trend and only additive features, `beta` is integrated
+    /// out while sampling, so the chains mix: without that, about 95% of these
+    /// draws hit the maximum tree depth. With this seed, one chain then settles
+    /// in a poorer mode early in warmup, with a larger `sigma_obs`, and is
+    /// moved to the best chain, so all the chains agree; unless chains aren't
+    /// moved.
+    #[test]
+    fn fit_mcmc_logistic() {
+        let train = daily_univariate_ts();
+        let train = train.clone().with_cap(vec![80.0; train.len()]).unwrap();
+        let opts = ProphetOptions {
+            growth: GrowthType::Logistic,
+            ..Default::default()
+        };
+        let sample_opts = SampleOpts {
+            warmup: Some(150),
+            samples: Some(50),
+            seed: Some(1),
+            ..Default::default()
+        };
+        // The lowest and highest of the chains' mean `sigma_obs`.
+        let sigma_range = |sample_opts| {
+            let mut mcmc = Prophet::new(opts.clone(), NativeOptimizer::new());
+            mcmc.fit_mcmc(train.clone(), sample_opts).unwrap();
+            let samples = mcmc.samples.unwrap();
+            assert_eq!(samples.len(), 200);
+            assert!(
+                samples.max_treedepth_hits < 20,
+                "{} draws hit the maximum tree depth",
+                samples.max_treedepth_hits
+            );
+            let sigma: Vec<f64> = samples
+                .sigma_obs
+                .as_chunks::<50>()
+                .0
+                .iter()
+                .map(|chain| chain.iter().map(|s| **s).sum::<f64>() / 50.0)
+                .collect();
+            (
+                sigma.iter().copied().nanmin(true),
+                sigma.iter().copied().nanmax(true),
+            )
+        };
+        let (lo, hi) = sigma_range(sample_opts.clone());
+        assert!(
+            hi < 1.1 * lo,
+            "the chains' mean sigma_obs differ: {lo} to {hi}"
+        );
+        // Without moving it, the chain stays in the poorer mode.
+        let (lo, hi) = sigma_range(sample_opts.with_rescue_chains(false));
+        assert!(
+            hi > 1.1 * lo,
+            "the chains' mean sigma_obs agree: {lo} to {hi}"
+        );
+    }
+
+    /// Without features, a logistic trend has no `beta` to integrate out.
+    #[test]
+    fn fit_mcmc_logistic_trend_only() {
+        let train = daily_univariate_ts();
+        let train = train.clone().with_cap(vec![80.0; train.len()]).unwrap();
+        let opts = ProphetOptions {
+            growth: GrowthType::Logistic,
+            yearly_seasonality: SeasonalityOption::Manual(false),
+            weekly_seasonality: SeasonalityOption::Manual(false),
+            daily_seasonality: SeasonalityOption::Manual(false),
+            ..Default::default()
+        };
+        let mut mcmc = Prophet::new(opts, NativeOptimizer::new());
+        let sample_opts = SampleOpts {
+            warmup: Some(20),
+            samples: Some(10),
+            seed: Some(1),
+            ..Default::default()
+        };
+        mcmc.fit_mcmc(train, sample_opts).unwrap();
+        assert_eq!(mcmc.samples.as_ref().unwrap().len(), 40);
     }
 
     /// With no changepoints, the placeholder's rate change is folded into

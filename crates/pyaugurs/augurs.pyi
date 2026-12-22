@@ -87,7 +87,8 @@ def optimize_prophet(
     tol_grad: float = 1e-8,
     tol_rel_grad: float = 1e7,
     tol_param: float = 1e-8,
-    history_size: int = 5,
+    history_size: int | None = None,
+    split_delta: bool | None = None,
     jacobian: bool = False,
 ) -> dict[str, Any]:
     """
@@ -106,7 +107,10 @@ class ProphetBackend:
     Assign it to a model before fitting (`m.stan_backend = ProphetBackend()`).
     It fits like Prophet's CmdStanPy backend: Newton for fewer than 100
     points, otherwise L-BFGS, with `iter=10000`, falling back to Newton if
-    L-BFGS fails and `newton_fallback` is set. With `mcmc_samples`, it
+    L-BFGS fails and `newton_fallback` is set. The exception is a logistic
+    trend with at least 10,000 points, where L-BFGS keeps a longer history
+    than Stan's and splits the changepoints' rate adjustments, unless
+    `history_size` and `split_delta` say otherwise. With `mcmc_samples`, it
     samples with augurs' port of Stan's No-U-Turn sampler. Creating one
     calls `register_prophet_backend`.
     """
@@ -145,13 +149,20 @@ class ProphetBackend:
         """
         Sample the model's parameters with MCMC, like the CmdStanPy backend: 4
         chains of `samples // 2` warmup and `samples // 2` sampling
-        iterations, all starting from `stan_init`. Takes CmdStanPy's
-        `chains`, `iter_warmup`, `seed`, `adapt_delta`, `max_treedepth`,
-        `inits` and `init`, ignores its options that only affect how it runs,
-        such as `show_progress`, and raises `TypeError` for others, such as
-        `thin`. Returns `k`, `m` and `sigma_obs` with a value per draw, and
+        iterations, starting from `inits` or `init` if given and otherwise
+        from `stan_init`. For a logistic trend with only additive features,
+        whose chains can settle in modes much poorer than the best, it starts
+        them from different points without `inits` or `init`, unless
+        `disperse_starts=False`, and unless `rescue_chains=False` moves any
+        chain far behind the best early in warmup to the best's position.
+        Takes CmdStanPy's `chains`, `iter_warmup`, `seed`, `adapt_delta`,
+        `max_treedepth`, `inits` and `init`, and `disperse_starts` and
+        `rescue_chains`, ignores CmdStanPy's options that only affect how it
+        runs, such as `show_progress`, and raises `TypeError` for others, such
+        as `thin`. Returns `k`, `m` and `sigma_obs` with a value per draw, and
         `delta` and `beta` with a row per draw. Logs a warning on the
-        `augurs` logger if draws diverged or hit the maximum tree depth.
+        `augurs` logger if draws diverged or hit the maximum tree depth, or
+        if chains were moved.
         """
 
 def register_prophet_backend() -> None:
@@ -260,13 +271,16 @@ class Prophet:
         tol_grad: float = 1e-8,
         tol_rel_grad: float = 1e7,
         tol_param: float = 1e-8,
-        history_size: int = 5,
+        history_size: int | None = None,
+        split_delta: bool | None = None,
         jacobian: bool = False,
         chains: int = 4,
         iter_warmup: int | None = None,
         seed: int | None = None,
         adapt_delta: float = 0.8,
         max_treedepth: int = 10,
+        disperse_starts: bool = True,
+        rescue_chains: bool = True,
     ) -> Prophet:
         """
         Fit the model to historical data.
@@ -280,7 +294,8 @@ class Prophet:
         `mcmc_samples // 2`) warmup iterations and `mcmc_samples // 2` draws.
         `seed` makes the draws reproducible, and raising `adapt_delta` or
         `max_treedepth` can help if the `augurs` logger warns of divergences
-        or of draws that hit the maximum tree depth.
+        or of draws that hit the maximum tree depth. `disperse_starts` and
+        `rescue_chains` are as for `ProphetBackend.sampling`.
 
         Raises `RuntimeError` if the optimization or sampling fails.
         """

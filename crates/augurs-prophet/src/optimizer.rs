@@ -213,10 +213,20 @@ pub struct OptimizeOpts {
     pub tol_rel_grad: Option<f64>,
     /// Convergence tolerance on changes in parameter value.
     pub tol_param: Option<f64>,
-    /// Size of the history for LBFGS Hessian approximation. The value should
-    /// be less than the dimensionality of the parameter space. 5-10 usually
-    /// sufficient.
+    /// Size of the history for the L-BFGS Hessian approximation. Stan's
+    /// default is 5. [`NativeOptimizer`](crate::NativeOptimizer) uses 40
+    /// instead for a logistic trend with at least 10,000 points, where 5 is
+    /// too few for L-BFGS to converge in a reasonable number of iterations.
     pub history_size: Option<u32>,
+    /// Whether L-BFGS optimizes the changepoints' rate adjustments `delta`
+    /// as `u² - v²` rather than directly, as Stan does. Their Laplace prior's
+    /// `|delta|` then becomes `u² + v²`, which is smooth where `|delta|` has
+    /// a kink at 0, and the optimum is the same. Only
+    /// [`NativeOptimizer`](crate::NativeOptimizer) uses this. It defaults to
+    /// `true` for a logistic trend with at least 10,000 points, where
+    /// splitting speeds L-BFGS up and keeps it from occasionally stopping far
+    /// short of the optimum, and to `false` otherwise.
+    pub split_delta: Option<bool>,
     /// Total number of iterations.
     pub iter: Option<u32>,
     /// When `true`, use the Jacobian matrix to approximate the Hessian.
@@ -256,6 +266,26 @@ pub struct SampleOpts {
     /// The maximum depth of each trajectory's tree, so each iteration takes
     /// at most `2^max_treedepth` steps. Defaults to 10.
     pub max_treedepth: Option<u32>,
+    /// Whether chains integrating out `beta`, as
+    /// [`NativeOptimizer`](crate::NativeOptimizer) does for a logistic trend
+    /// with only additive features, start from different points rather than
+    /// all from the initial values. Defaults to `true`.
+    ///
+    /// The first chain then starts where the trend fits best with the rate
+    /// adjustments held at their initial values, and the others from `k` and
+    /// `m` drawn uniformly from (-2, 2), as Stan's random initial values are.
+    /// Set it to `false` to start every chain from the initial values.
+    pub disperse_starts: Option<bool>,
+    /// Whether to move chains integrating out `beta` that are far behind the
+    /// best chain early in warmup to its position. Defaults to `true`.
+    ///
+    /// Each move logs a warning. A chain on that density can settle in a mode
+    /// much poorer than the best and rarely leave it, but the move also takes
+    /// chains out of any mode that holds much of the posterior's mass but has
+    /// a lower density than the best. Set it to `false` to keep the chains
+    /// independent; [`NativeOptimizer`](crate::NativeOptimizer) still warns
+    /// if a chain's draws end up far below the best chain's.
+    pub rescue_chains: Option<bool>,
 }
 
 setters!(OptimizeOpts {
@@ -269,6 +299,7 @@ setters!(OptimizeOpts {
     with_tol_rel_grad(tol_rel_grad: f64),
     with_tol_param(tol_param: f64),
     with_history_size(history_size: u32),
+    with_split_delta(split_delta: bool),
     with_iter(iter: u32),
     with_jacobian(jacobian: bool),
     with_refresh(refresh: u32),
@@ -281,6 +312,8 @@ setters!(SampleOpts {
     with_seed(seed: u64),
     with_adapt_delta(adapt_delta: f64),
     with_max_treedepth(max_treedepth: u32),
+    with_disperse_starts(disperse_starts: bool),
+    with_rescue_chains(rescue_chains: bool),
 });
 
 /// Draws from the posterior distribution of the parameters, from MCMC sampling.
@@ -308,6 +341,10 @@ pub struct Samples {
     /// sampler was inefficient.
     #[cfg_attr(feature = "serde", serde(default))]
     pub max_treedepth_hits: u32,
+    /// How many chains were far behind the best early in warmup, so were
+    /// moved to its position; see [`SampleOpts::rescue_chains`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rescued_chains: u32,
 }
 
 impl Samples {

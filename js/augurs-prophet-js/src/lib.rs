@@ -146,22 +146,34 @@ impl Prophet {
 
     /// Fit the model to some training data.
     ///
-    /// With `mcmcSamples`, this samples with MCMC, and `opts` is unused.
+    /// `opts` are optimizer options, or with `mcmcSamples`, sampling
+    /// options.
     #[wasm_bindgen]
     pub fn fit(
         &mut self,
         data: TrainingData,
-        opts: Option<OptimizeOptions>,
+        #[wasm_bindgen(
+            unchecked_optional_param_type = "ProphetOptimizeOptions | ProphetSampleOptions"
+        )]
+        opts: JsValue,
     ) -> Result<(), JsError> {
         let data = data.try_into()?;
+        let given = !opts.is_undefined() && !opts.is_null();
         if self.mcmc_samples > 0 {
-            // As in Prophet: 4 chains, each with half the samples as warmup.
-            let half = self.mcmc_samples / 2;
-            let opts = augurs_prophet::SampleOpts::default()
-                .with_warmup(half)
-                .with_samples(half);
-            return Ok(self.inner.fit_mcmc(data, opts)?);
+            let opts: SampleOptions = if given {
+                serde_wasm_bindgen::from_value(opts)?
+            } else {
+                SampleOptions::default()
+            };
+            return Ok(self
+                .inner
+                .fit_mcmc(data, opts.into_opts(self.mcmc_samples))?);
         }
+        let opts: Option<OptimizeOptions> = if given {
+            Some(serde_wasm_bindgen::from_value(opts)?)
+        } else {
+            None
+        };
         Ok(self
             .inner
             .fit(data, opts.map(Into::into).unwrap_or_default())?)
@@ -343,6 +355,56 @@ impl From<Standardize> for augurs_prophet::Standardize {
 // Intermediate structs with different serde implementations or field names, since
 // the 'libprophet' / 'wasmstan' optimize function expects different field names.
 
+/// Options for MCMC sampling, for `fit` with `mcmcSamples`. As in Prophet,
+/// each chain has `mcmcSamples / 2` warmup iterations and `mcmcSamples / 2`
+/// draws.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+#[tsify(from_wasm_abi, into_wasm_abi, type_prefix = "Prophet")]
+pub struct SampleOptions {
+    /// The number of chains, run one after another. Defaults to 4.
+    #[tsify(optional)]
+    pub chains: Option<u32>,
+    /// The random seed of the sampler, as in Rust and Python. Defaults to a
+    /// random one.
+    #[tsify(optional)]
+    pub seed: Option<u64>,
+    /// The average acceptance statistic that step size adaptation aims for,
+    /// between 0 and 1. Defaults to 0.8.
+    #[tsify(optional)]
+    pub adapt_delta: Option<f64>,
+    /// The maximum depth of each trajectory's tree. Defaults to 10.
+    #[tsify(optional)]
+    pub max_treedepth: Option<u32>,
+    /// For a logistic trend with only additive features, whether the chains
+    /// start from different points rather than all from the initial values.
+    /// Defaults to `true`.
+    #[tsify(optional)]
+    pub disperse_starts: Option<bool>,
+    /// For a logistic trend with only additive features, whether to move
+    /// chains that are far behind the best chain early in warmup to its
+    /// position. Each move logs a warning. Defaults to `true`; set it to
+    /// `false` to keep the chains independent.
+    #[tsify(optional)]
+    pub rescue_chains: Option<bool>,
+}
+
+impl SampleOptions {
+    fn into_opts(self, mcmc_samples: u32) -> augurs_prophet::SampleOpts {
+        let half = mcmc_samples / 2;
+        let mut opts = augurs_prophet::SampleOpts::default()
+            .with_chains(self.chains.unwrap_or(4))
+            .with_warmup(half)
+            .with_samples(half);
+        opts.seed = self.seed;
+        opts.adapt_delta = self.adapt_delta;
+        opts.max_treedepth = self.max_treedepth;
+        opts.disperse_starts = self.disperse_starts;
+        opts.rescue_chains = self.rescue_chains;
+        opts
+    }
+}
+
 /// Arguments for optimization.
 #[derive(Debug, Clone, Deserialize, Serialize, Tsify)]
 #[serde(rename_all = "camelCase")]
@@ -375,11 +437,22 @@ pub struct OptimizeOptions {
     /// Convergence tolerance on changes in parameter value.
     #[tsify(optional)]
     pub tol_param: Option<f64>,
-    /// Size of the history for LBFGS Hessian approximation. The value should
-    /// be less than the dimensionality of the parameter space. 5-10 usually
-    /// sufficient.
+    /// Size of the history for the L-BFGS Hessian approximation. Stan's
+    /// default is 5. The built-in optimizer uses 40 instead for a logistic
+    /// trend with at least 10,000 points, where 5 is too few for L-BFGS to
+    /// converge in a reasonable number of iterations.
     #[tsify(optional)]
     pub history_size: Option<u32>,
+    /// Whether L-BFGS optimizes the changepoints' rate adjustments `delta`
+    /// as `u² - v²` rather than directly, as Stan does. Their Laplace prior's
+    /// `|delta|` then becomes `u² + v²`, which is smooth where `|delta|` has
+    /// a kink at 0, and the optimum is the same. Only the built-in optimizer
+    /// uses this. It defaults to `true` for a logistic trend with at least
+    /// 10,000 points, where splitting speeds L-BFGS up and keeps it from
+    /// occasionally stopping far short of the optimum, and to `false`
+    /// otherwise.
+    #[tsify(optional)]
+    pub split_delta: Option<bool>,
     /// Total number of iterations.
     #[tsify(optional)]
     pub iter: Option<u32>,
@@ -405,6 +478,7 @@ impl From<&augurs_prophet::optimizer::OptimizeOpts> for OptimizeOptions {
             tol_rel_grad: opts.tol_rel_grad,
             tol_param: opts.tol_param,
             history_size: opts.history_size,
+            split_delta: opts.split_delta,
             iter: opts.iter,
             jacobian: opts.jacobian,
             refresh: opts.refresh,
@@ -425,6 +499,7 @@ impl From<OptimizeOptions> for augurs_prophet::optimizer::OptimizeOpts {
         o.tol_rel_grad = opts.tol_rel_grad;
         o.tol_param = opts.tol_param;
         o.history_size = opts.history_size;
+        o.split_delta = opts.split_delta;
         o.iter = opts.iter;
         o.jacobian = opts.jacobian;
         o.refresh = opts.refresh;
@@ -1211,7 +1286,9 @@ pub struct Options {
 
     /// If positive, fit the model with MCMC sampling instead of optimizing
     /// it, as Prophet does: 4 chains, each with `mcmcSamples / 2` warmup
-    /// iterations and `mcmcSamples / 2` draws. Then the seasonalities,
+    /// iterations and `mcmcSamples / 2` draws. Pass sampling options to
+    /// `fit` to change the number of chains or set a seed, among others.
+    /// Then the seasonalities,
     /// holidays and regressors get uncertainty intervals too.
     ///
     /// Only the built-in optimizer can sample. In WebAssembly the chains

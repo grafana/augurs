@@ -225,6 +225,23 @@ def test_sampling_options(caplog):
     assert "maximum tree depth" in caplog.text
 
 
+def test_sampling_starts_from_given_inits():
+    # Chains on a logistic trend with additive features start from different
+    # points, unless initial values are given. A draw after no warmup is
+    # close to where its chain started.
+    init, data, _ = stan_inputs()
+    data = dict(data, trend_indicator=1, cap=np.full(data["T"], 1.5))
+    init = dict(init, k=1.0, m=0.2)
+
+    def first_k(**kwargs):
+        return ProphetBackend().sampling(init, data, 2, chains=4, iter_warmup=0, seed=1, **kwargs)["k"]
+
+    assert np.ptp(first_k()) > 1
+    for given in [{"inits": init}, {"init": {"k": 1.0, "m": 0.2}}]:
+        np.testing.assert_allclose(first_k(**given), 1.0, atol=0.3)
+    assert np.ptp(first_k(inits=init, disperse_starts=True)) > 1
+
+
 def test_pickle():
     backend = pickle.loads(pickle.dumps(ProphetBackend(newton_fallback=False)))
     assert not backend.newton_fallback

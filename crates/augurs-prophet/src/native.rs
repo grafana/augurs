@@ -14,11 +14,13 @@
 //! adjustment for that transform is only included if [`OptimizeOpts::jacobian`]
 //! is `true`.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Mutex};
 
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, Rng, RngExt, SeedableRng};
+use statrs::distribution::Normal;
 
 use crate::{
+    features::DistinctRows,
     nuts,
     optimizer::{
         Algorithm, Data, Error, InitialParams, OptimizeOpts, OptimizedParams, Optimizer,
@@ -34,12 +36,17 @@ use crate::{
 ///
 /// The L-BFGS (the default) and Newton algorithms are implemented, ported
 /// from Stan. If BFGS is requested a warning is logged and L-BFGS is used.
+/// The defaults are Stan's, except that for a logistic trend with at least
+/// 10,000 points L-BFGS keeps a longer history and optimizes the
+/// changepoints' rate adjustments in a form without the kink in their prior:
+/// see [`OptimizeOpts::history_size`] and [`OptimizeOpts::split_delta`].
 ///
 /// Results match Stan's closely but not exactly. L-BFGS amplifies rounding
 /// differences on Prophet's objective, whose Laplace prior on the changepoints
 /// is not smooth, so even different builds of Stan disagree slightly about
 /// the optimum. Predictions typically differ by well under 1% of the range
-/// of the data.
+/// of the data. Fits of long logistic trends usually end closer to the
+/// optimum than Stan's, and avoid its rare stops far short of it.
 ///
 /// # Example
 ///
@@ -68,6 +75,21 @@ impl NativeOptimizer {
     }
 }
 
+/// When sampling the collapsed density, how many warmup iterations every
+/// chain runs before any far behind the best is moved to it, or half the
+/// warmup if that's fewer. With at least 150 warmup iterations, that's the
+/// end of Stan's initial stage of warmup, before the metric is first adapted.
+const RESCUE_AT: u32 = 75;
+/// Over how many of those iterations to compare the chains' potentials.
+const RESCUE_TAIL: usize = 25;
+/// How much higher a chain's mean potential must be than the best chain's
+/// for it to count as far behind, in nats.
+const RESCUE_MARGIN: f64 = 20.0;
+/// The most parameters for which the sampler sets up dense matrices of them,
+/// to whiten the model or integrate out `beta`. Those take memory in the
+/// square of their number and time in its cube: 8 MB at this size.
+const MAX_DENSE: usize = 1_000;
+
 impl Optimizer for NativeOptimizer {
     fn optimize(
         &self,
@@ -81,10 +103,13 @@ impl Optimizer for NativeOptimizer {
         let mut model = Model::new(data, opts.jacobian.unwrap_or(false))?;
         let x0 = initial_point(init, &model.inputs)?;
 
-        let settings = Settings::new(opts);
+        let settings = Settings::for_data(opts, data);
+        let split = Split::new(&model.inputs);
         let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
         let x = if opts.algorithm == Some(Algorithm::Newton) {
             newton(&mut func, x0, settings.max_iter)?
+        } else if settings.split_delta {
+            split.minimize(&mut func, &x0, &settings)?
         } else {
             minimize(&mut func, x0, &settings)?
         };
@@ -112,6 +137,39 @@ impl Optimizer for NativeOptimizer {
     /// As in Stan, `sigma_obs` is sampled on the log scale with the
     /// Jacobian adjustment. Chains run in parallel threads, except on
     /// WebAssembly where they run one after another.
+    ///
+    /// Unlike Stan, with a linear or flat trend and only additive features
+    /// the sampler runs in coordinates whitened by the curvature of the log
+    /// density at its mode, which is found first with L-BFGS. The trend and
+    /// low-order seasonality terms are often strongly correlated, which
+    /// Stan's diagonal metric can't adapt to: most transitions then hit the
+    /// maximum tree depth, and the chains explore the posterior slowly.
+    /// Whitening removes the correlations, so sampling takes a fraction of
+    /// the gradient evaluations and the draws are much less correlated. The
+    /// posterior is the same, but the draws for a given seed differ from
+    /// Stan's.
+    ///
+    /// With a logistic trend and only additive features, the curvature at the
+    /// mode doesn't describe the posterior well, so `beta` is integrated out
+    /// instead: the sampler draws the other parameters from their marginal
+    /// posterior, then each draw's `beta` from its normal posterior given
+    /// them. The marginal posterior often has modes much poorer than the
+    /// best, such as ones in which the changepoints' rate adjustments rather
+    /// than `k` and `m` carry the trend, and a chain that falls into one
+    /// rarely leaves it. So unless [`SampleOpts::disperse_starts`] is
+    /// `false`, the chains don't all start from `init`: the first starts
+    /// where `k`, `m` and `sigma_obs` fit best with the rate adjustments held
+    /// at `init`'s, found with L-BFGS, and the others from `k` and `m` drawn
+    /// uniformly from (-2, 2), the range of Stan's random initial values.
+    /// Unless [`SampleOpts::rescue_chains`] is `false`, after the first 75
+    /// warmup iterations, or half the warmup if that's fewer, any chain whose
+    /// log density is far below the best chain's is moved to the best chain's
+    /// position, with a warning. Either way, a warning is logged if any
+    /// chain's draws end up far below the best's.
+    ///
+    /// The sampler doesn't whiten a model with more than 1,000 parameters,
+    /// nor integrate out more than 1,000 coefficients of `beta`, and warns
+    /// instead: setting them up would take too much memory and time.
     fn sample(
         &self,
         init: &InitialParams,
@@ -139,32 +197,142 @@ impl Optimizer for NativeOptimizer {
             delta,
         };
         // Seed each chain from a generator seeded with `seed`, so runs with
-        // different seeds don't share chains.
+        // different seeds don't share chains: first its sampler, then its
+        // draws of `beta` if those are integrated out.
         let mut seeds = StdRng::seed_from_u64(opts.seed.unwrap_or_else(rand::random));
-        let seeds = (0..chains).map(|_| seeds.next_u64()).collect::<Vec<_>>();
-        let chains = run_chains(chains, |chain| {
+        let seeds = (0..2 * chains)
+            .map(|_| seeds.next_u64())
+            .collect::<Vec<_>>();
+        let collapsed = Collapsed::new(data, &model);
+        let whitening = Whitening::new(&model, &x0);
+        // Chains on the collapsed density can settle in a much poorer mode
+        // than the best, so they start from different points, all run to the
+        // end of the first stage of warmup, then any far behind the best are
+        // moved to it.
+        let disperse = collapsed.is_some() && opts.disperse_starts.unwrap_or(true);
+        let rescue_at = if collapsed.is_some() && opts.rescue_chains.unwrap_or(true) {
+            RESCUE_AT.min(settings.warmup / 2)
+        } else {
+            0
+        };
+        let start = match (&collapsed, &whitening) {
+            (Some(c), _) if disperse => c.start(&x0),
+            (Some(c), _) => c.without_beta(&x0),
+            (None, Some(w)) => w.phi(&x0),
+            (None, None) => x0.clone(),
+        };
+        let (collapsed_ref, whitening_ref) = (collapsed.as_ref(), whitening.as_ref());
+        let begin = |chain: u32| {
             let mut model = model.clone();
-            let rng = StdRng::seed_from_u64(seeds[chain as usize]);
+            let mut collapsed = collapsed_ref.cloned();
+            let mut theta = vec![0.0; x0.len()];
+            let potential = move |x: &[f64], g: &mut [f64]| match (&mut collapsed, whitening_ref) {
+                (Some(c), _) => c.eval(x, g),
+                (None, Some(w)) => {
+                    w.theta(x, &mut theta);
+                    let f = model.eval(&theta, g)?;
+                    w.gradient(g);
+                    Some(f)
+                }
+                (None, None) => model.eval(x, g),
+            };
+            let mut rng = StdRng::seed_from_u64(seeds[chain as usize]);
+            let mut start = start.clone();
+            if disperse && chain > 0 {
+                for i in [K, M] {
+                    start[i] = rng.random_range(-2.0..2.0);
+                }
+            }
             // `Error` isn't `Send`, so errors cross the thread boundary as strings.
-            nuts::sample(
-                move |x: &[f64], g: &mut [f64]| model.eval(x, g),
-                rng,
-                &x0,
-                &settings,
-            )
-            .map_err(|e| e.to_string())
-        })
+            nuts::start(potential, rng, &start, &settings).map_err(|e| e.to_string())
+        };
+        // The draws of the full parameters, from those sampled.
+        let complete = |chain: u32, mut chain_draws: nuts::Chain| {
+            if let Some(w) = whitening_ref {
+                let mut theta = vec![0.0; x0.len()];
+                for draw in chain_draws.draws.chunks_exact_mut(x0.len()) {
+                    theta.copy_from_slice(draw);
+                    w.theta(&theta, draw);
+                }
+            }
+            if let Some(collapsed) = collapsed_ref {
+                let mut collapsed = collapsed.clone();
+                let mut rng = StdRng::seed_from_u64(seeds[(chains + chain) as usize]);
+                chain_draws.draws = chain_draws
+                    .draws
+                    .chunks_exact(start.len())
+                    .flat_map(|draw| collapsed.complete(draw, &mut rng))
+                    .collect();
+            }
+            chain_draws
+        };
+        let mut rescued_chains = 0;
+        let chains = if rescue_at > 0 {
+            let mut warmups = run_chains(chains, |chain| {
+                let mut warmup = begin(chain)?;
+                warmup
+                    .run(rescue_at, &settings)
+                    .map_err(|e| e.to_string())?;
+                Ok(warmup)
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(Error::string)?;
+            let tail = RESCUE_TAIL.min(rescue_at as usize);
+            for chain in nuts::rescue(&mut warmups, tail, RESCUE_MARGIN) {
+                rescued_chains += 1;
+                tracing::warn!(
+                    "moved chain {chain}, whose log density was more than {RESCUE_MARGIN:.0} \
+                     below the best chain's after {rescue_at} warmup iterations, to the best \
+                     chain's position; set rescue_chains to false to keep the chains independent"
+                );
+            }
+            let warmups: Vec<_> = warmups.into_iter().map(|w| Mutex::new(Some(w))).collect();
+            run_chains(chains, |chain| {
+                let warmup = warmups[chain as usize]
+                    .lock()
+                    .expect("not poisoned")
+                    .take()
+                    .expect("each chain runs once");
+                let chain_draws = warmup.finish(&settings).map_err(|e| e.to_string())?;
+                Ok(complete(chain, chain_draws))
+            })
+        } else {
+            // Each chain runs to the end at once, so where chains run one
+            // after another, as on WebAssembly, only one's state is held.
+            run_chains(chains, |chain| {
+                let chain_draws = begin(chain)?.finish(&settings).map_err(|e| e.to_string())?;
+                Ok(complete(chain, chain_draws))
+            })
+        }
         .into_iter()
-        .collect::<Result<Vec<_>, _>>()
+        .collect::<Result<Vec<_>, String>>()
         .map_err(Error::string)?;
 
         for (i, c) in chains.iter().enumerate() {
             tracing::debug!(
                 chain = i,
+                whitened = whitening.is_some(),
+                collapsed = collapsed.is_some(),
                 stepsize = c.stepsize,
                 n_leapfrog = c.n_leapfrog,
                 "finished sampling"
             );
+        }
+        if collapsed.is_some() {
+            let best = chains
+                .iter()
+                .map(|c| c.mean_potential)
+                .fold(f64::INFINITY, f64::min);
+            for (i, c) in chains.iter().enumerate() {
+                let gap = c.mean_potential - best;
+                if gap > RESCUE_MARGIN {
+                    tracing::warn!(
+                        "chain {i}'s draws have a log density {gap:.0} lower on average than \
+                         the best chain's, so it may have sampled a poorer mode than the others"
+                    );
+                }
+            }
         }
         let n_draws = chains.len() * settings.samples as usize;
         let divergences: u32 = chains.iter().map(|c| c.divergences).sum();
@@ -191,6 +359,7 @@ impl Optimizer for NativeOptimizer {
             beta: Vec::with_capacity(n_draws),
             divergences,
             max_treedepth_hits: max_depth_hits,
+            rescued_chains,
         };
         for draw in chains.iter().flat_map(|c| c.draws.chunks_exact(x0.len())) {
             let p = inputs.unpack(draw);
@@ -205,6 +374,28 @@ impl Optimizer for NativeOptimizer {
         }
         Ok(samples)
     }
+}
+
+/// The columns `X[:, k] * indicators[k]` that aren't all zero, as `(k, column)`.
+fn feature_columns(data: &Data, indicators: &[i32]) -> Vec<(usize, Vec<f64>)> {
+    let n_regressors = indicators.len();
+    indicators
+        .iter()
+        .enumerate()
+        .filter(|(_, &s)| s != 0)
+        .map(|(k, &s)| {
+            let scale = f64::from(s);
+            let column: Vec<f64> = data
+                .X
+                .iter()
+                .skip(k)
+                .step_by(n_regressors)
+                .map(|x| x * scale)
+                .collect();
+            (k, column)
+        })
+        .filter(|(_, col)| col.iter().any(|&x| x != 0.0))
+        .collect()
 }
 
 /// The parameter vector for `init`.
@@ -224,6 +415,408 @@ fn initial_point(init: &InitialParams, inputs: &Inputs<'_>) -> Result<Vec<f64>, 
     x0.extend_from_slice(&init.beta);
     x0.push(f64::from(init.sigma_obs).ln());
     Ok(x0)
+}
+
+/// An affine change of variables for sampling, `theta = center + L^-T phi`,
+/// where `L L'` is the Hessian of the negative log density at its mode,
+/// `center`.
+///
+/// With a linear or flat trend and only additive features, the log density
+/// is Gaussian in every parameter apart from the changepoints (whose Laplace
+/// priors have a kink at zero) and `sigma_obs`. Its parameters are strongly
+/// correlated, though: over a year or two of data, low-order seasonality terms
+/// trade off against the trend's offset and slope, with only their wide priors
+/// to hold them. Stan's diagonal metric can't follow such a ridge, so most
+/// transitions hit the maximum tree depth and the chains barely move along it.
+/// In `phi` the posterior is close to a standard normal, so the sampler isn't
+/// slowed by the correlations, and the draws are mapped back to `theta`.
+///
+/// This changes how the posterior is explored, not the posterior. It isn't
+/// used for logistic trends or multiplicative features, where the curvature at
+/// the mode doesn't describe the posterior's shape well.
+#[derive(Debug, Clone)]
+struct Whitening {
+    center: Vec<f64>,
+    /// `L`, lower triangular, row-major.
+    l: Vec<f64>,
+}
+
+impl Whitening {
+    /// The whitening for `model`, the density to sample, if its likelihood is
+    /// projected. Returns `None` if finding the mode or factoring the Hessian
+    /// fails, so the sampler runs in the original parameters instead.
+    fn new(model: &Model<'_>, x0: &[f64]) -> Option<Self> {
+        let Likelihood::Projected(projected) = &model.likelihood else {
+            return None;
+        };
+        if x0.len() > MAX_DENSE {
+            tracing::warn!(
+                "sampling without whitening, which may mix slowly: the model has {} \
+                 parameters, more than {MAX_DENSE}",
+                x0.len()
+            );
+            return None;
+        }
+        let mut m = model.clone();
+        let center = minimize(
+            &mut |x: &[f64], g: &mut [f64]| m.eval(x, g),
+            x0.to_vec(),
+            &Settings::new(&Default::default()),
+        )
+        .inspect_err(|e| {
+            tracing::warn!("sampling without whitening, which may mix slowly: no mode found: {e}")
+        })
+        .ok()?;
+        let n = center.len();
+        let hessian = projected.hessian(&model.inputs, &center);
+        let Some(cholesky) =
+            nalgebra::Cholesky::new(nalgebra::DMatrix::from_row_slice(n, n, &hessian))
+        else {
+            tracing::warn!(
+                "sampling without whitening, which may mix slowly: \
+                 the Hessian at the mode isn't positive definite"
+            );
+            return None;
+        };
+        let l = cholesky.l();
+        tracing::debug!("sampling in coordinates whitened by the Hessian at the mode");
+        Some(Self {
+            center,
+            l: (0..n * n).map(|i| l[(i / n, i % n)]).collect(),
+        })
+    }
+
+    /// `phi` for `theta`: `L' (theta - center)`.
+    fn phi(&self, theta: &[f64]) -> Vec<f64> {
+        let n = self.center.len();
+        (0..n)
+            .map(|i| {
+                (i..n)
+                    .map(|j| self.l[j * n + i] * (theta[j] - self.center[j]))
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// Write `theta` for `phi`, solving `L' (theta - center) = phi`.
+    fn theta(&self, phi: &[f64], theta: &mut [f64]) {
+        let n = self.center.len();
+        for i in (0..n).rev() {
+            let sum: f64 = (i + 1..n).map(|j| self.l[j * n + i] * theta[j]).sum();
+            theta[i] = (phi[i] - sum) / self.l[i * n + i];
+        }
+        for (t, c) in theta.iter_mut().zip(&self.center) {
+            *t += c;
+        }
+    }
+
+    /// Turn a gradient with respect to `theta` into one with respect to
+    /// `phi`, `L^-1 grad`, in place.
+    fn gradient(&self, grad: &mut [f64]) {
+        let n = self.center.len();
+        for i in 0..n {
+            let sum: f64 = (0..i).map(|j| self.l[i * n + j] * grad[j]).sum();
+            grad[i] = (grad[i] - sum) / self.l[i * n + i];
+        }
+    }
+}
+
+/// The density with `beta` integrated out, for sampling a logistic trend with
+/// only additive features.
+///
+/// With only additive features the mean, `trend + X beta`, is linear in
+/// `beta`, so given the other parameters `beta` is normal: its precision is
+/// `H = X'X / sigma^2 + Sigma^-1` for its prior covariance `Sigma`, and its
+/// mean is `beta_hat = H^-1 X' (y - trend) / sigma^2`. Integrating it out
+/// leaves a density over `[k, m, delta, log(sigma_obs)]`: up to a constant,
+/// the joint density at `beta_hat`, divided by `sqrt(det(H))`. The sampler
+/// samples that, then draws `beta` from its normal for each draw.
+///
+/// That removes the correlations between the trend and low-order seasonality
+/// terms from what the sampler explores, which is what makes chains on the
+/// joint density so slow. Whitening (see [`Whitening`]) removes them too for
+/// linear and flat trends, for less work per step, but not for a logistic
+/// trend, whose curvature at the mode doesn't describe its posterior well.
+///
+/// With `W = Sigma^(1/2)` and the singular value decomposition `X W = U S V'`,
+/// `W X'X W = V Lambda V'` with `Lambda = S^2`, and `H = W^-1 V (I + Lambda /
+/// sigma^2) V' W^-1`, so with `B = W V`, `beta_hat = B (Lambda + sigma^2)^-1
+/// B' X' (y - trend)` and `det(H) = det(Sigma)^-1 prod(1 + lambda / sigma^2)`,
+/// for any `sigma`.
+#[derive(Debug, Clone)]
+struct Collapsed<'a> {
+    inputs: Inputs<'a>,
+    /// The index of each additive feature that isn't all zero: the columns
+    /// of `X`.
+    features: Vec<usize>,
+    /// With `X W = Q R` and `R = U S V'`, the columns of `P = Q U`, which are
+    /// orthonormal, so `X W = P S V'`. Only `P`'s first `n` rows: the rest
+    /// pad `X W`.
+    p: Vec<Vec<f64>>,
+    /// `S`: the singular values of `X W`.
+    s: Vec<f64>,
+    /// `B = W V`, column-major, with a row for each of `features`.
+    b: Vec<f64>,
+    /// The eigenvalues of `W X'X W`: the squares of `S`.
+    lambda: Vec<f64>,
+    /// Scratch space: the residuals `y - trend`, then `y - trend - X beta_hat`.
+    resid: Vec<f64>,
+    /// Scratch space: the derivative of the trend at each point with respect
+    /// to the argument of its inverse logit.
+    dtrend: Vec<f64>,
+}
+
+impl<'a> Collapsed<'a> {
+    /// The collapsed density for `model`, if it has a logistic trend and only
+    /// additive features.
+    fn new(data: &Data, model: &Model<'a>) -> Option<Self> {
+        let inputs = &model.inputs;
+        match &model.likelihood {
+            Likelihood::Direct(direct)
+                if inputs.trend_indicator == TrendIndicator::Logistic
+                    && direct.multiplicative.is_empty() => {}
+            _ => return None,
+        }
+        let additive = feature_columns(data, &data.s_a);
+        if additive.is_empty() {
+            // There's no `beta` to integrate out.
+            return None;
+        }
+        let q = additive.len();
+        if q > MAX_DENSE {
+            tracing::warn!(
+                "sampling beta rather than integrating it out, which may mix slowly: \
+                 it has {q} coefficients, more than {MAX_DENSE}"
+            );
+            return None;
+        }
+        let w: Vec<f64> = additive
+            .iter()
+            .map(|(k, _)| inputs.beta_precision[*k].sqrt().recip())
+            .collect();
+        let n = inputs.y.len();
+        // `X W`, with rows of zeros below if it has fewer rows than columns,
+        // so that its `R` is square.
+        let mut xw = nalgebra::DMatrix::zeros(n.max(q), q);
+        for (j, ((_, column), w)) in additive.iter().zip(&w).enumerate() {
+            for (i, x) in column.iter().enumerate() {
+                xw[(i, j)] = x * w;
+            }
+        }
+        // `X W` and its `R` have the same singular values and right singular
+        // vectors. Forming `W X'X W` instead would square its condition
+        // number, and could round away directions that the data identify.
+        let qr = xw.qr();
+        let r = qr.r();
+        // The SVD doesn't end on a matrix that isn't finite, which `X W` can
+        // give, or its QR decomposition if it overflows: leave that to the
+        // joint density, which reports it.
+        if !r.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let svd = nalgebra::SVD::new_unordered(r, true, true);
+        let u = svd.u.expect("U is computed");
+        let v_t = svd.v_t.expect("V is computed");
+        let pm = qr.q() * u;
+        Some(Self {
+            inputs: inputs.clone(),
+            b: (0..q * q)
+                .map(|ji| w[ji % q] * v_t[(ji / q, ji % q)])
+                .collect(),
+            lambda: svd.singular_values.iter().map(|s| s * s).collect(),
+            s: svd.singular_values.iter().copied().collect(),
+            p: (0..q)
+                .map(|j| pm.column(j).rows(0, n).iter().copied().collect())
+                .collect(),
+            features: additive.into_iter().map(|(k, _)| k).collect(),
+            resid: vec![0.0; n],
+            dtrend: vec![0.0; n],
+        })
+    }
+
+    /// Where to start sampling, given a point `x0` of the full parameters:
+    /// `x0` without `beta`, with `k`, `m` and `log(sigma_obs)` moved to the
+    /// mode of the density with the rate adjustments held at `x0`'s, if
+    /// L-BFGS finds it.
+    ///
+    /// Prophet's initial `k` and `m` come from the first and last
+    /// observations, which seasonality can put far from the trend, and the
+    /// rate adjustments can mimic the trend, in modes much poorer than the
+    /// one in which `k` and `m` carry it. Holding them still keeps L-BFGS
+    /// out of those.
+    fn start(&self, x0: &[f64]) -> Vec<f64> {
+        let log_sigma = DELTA + self.inputs.n_changepoints;
+        let mut start = self.without_beta(x0);
+        let fitted = [K, M, log_sigma];
+        let (mut density, mut x) = (self.clone(), start.clone());
+        let mut grad = vec![0.0; x.len()];
+        let mut func = |z: &[f64], g: &mut [f64]| {
+            for (&i, &v) in fitted.iter().zip(z) {
+                x[i] = v;
+            }
+            let f = density.eval(&x, &mut grad)?;
+            for (g, &i) in g.iter_mut().zip(&fitted) {
+                *g = grad[i];
+            }
+            Some(f)
+        };
+        let z0 = fitted.iter().map(|&i| start[i]).collect();
+        match minimize(&mut func, z0, &Settings::new(&OptimizeOpts::default())) {
+            Ok(z) => {
+                for (&i, v) in fitted.iter().zip(z) {
+                    start[i] = v;
+                }
+            }
+            Err(e) => tracing::warn!(
+                "starting the first chain at the initial values, which may be in a poor mode: \
+                 no fit of the trend found: {e}"
+            ),
+        }
+        start
+    }
+
+    /// `x0`, a point of the full parameters, without `beta`.
+    fn without_beta(&self, x0: &[f64]) -> Vec<f64> {
+        let log_sigma = DELTA + self.inputs.n_changepoints;
+        [&x0[..log_sigma], &x0[x0.len() - 1..]].concat()
+    }
+
+    /// The parameters at `x = [k, m, delta, log(sigma_obs)]`.
+    fn unpack<'x>(&self, x: &'x [f64]) -> Params<'x> {
+        let n_changepoints = self.inputs.n_changepoints;
+        Params {
+            k: x[K],
+            m: x[M],
+            delta: &x[DELTA..DELTA + n_changepoints],
+            beta: &[],
+            log_sigma: x[DELTA + n_changepoints],
+        }
+    }
+
+    /// Write `y - trend` and the trend's derivatives into the scratch space,
+    /// then return `B' beta_hat`, and the trend's segments.
+    fn conditional_mean(&mut self, p: &Params<'_>, sigma2: f64) -> (Vec<f64>, Segments) {
+        let inputs = &self.inputs;
+        let seg = inputs.segments(p);
+        for c in 0..=inputs.n_changepoints {
+            let (rate, offset) = (seg.rate[c], seg.offset[c]);
+            for i in inputs.segment(c) {
+                let s = inv_logit(rate * (inputs.t[i] - offset));
+                self.resid[i] = inputs.y[i] - inputs.cap[i] * s;
+                self.dtrend[i] = inputs.cap[i] * s * (1.0 - s);
+            }
+        }
+        // c = (S^2 + sigma^2)^-1 S P' resid. Projecting onto `P`, which is
+        // orthonormal, rather than forming `X' resid` and rotating it, keeps
+        // the rounding in `X`'s scale out of the directions the data can't
+        // identify, where the denominator would amplify it.
+        let c = self
+            .p
+            .iter()
+            .zip(&self.s)
+            .map(|(p, s)| s * dot_lanes(p, &self.resid) / (s * s + sigma2))
+            .collect();
+        (c, seg)
+    }
+
+    /// `B c`: the coefficient of each of `features`, for `c` in the
+    /// coordinates of `B`.
+    fn beta(&self, c: &[f64]) -> Vec<f64> {
+        let q = c.len();
+        let mut beta = vec![0.0; q];
+        for (j, c) in c.iter().enumerate() {
+            axpy(*c, &self.b[j * q..(j + 1) * q], &mut beta);
+        }
+        beta
+    }
+
+    /// The negative log density (up to a constant) at
+    /// `x = [k, m, delta, log(sigma_obs)]`, writing its gradient into `grad`.
+    fn eval(&mut self, x: &[f64], grad: &mut [f64]) -> Option<f64> {
+        let p = self.unpack(x);
+        let sigma2 = (2.0 * p.log_sigma).exp();
+        let (c, seg) = self.conditional_mean(&p, sigma2);
+        let inputs = &self.inputs;
+        // At beta_hat = B c: X beta_hat = P S c, and beta_hat's prior term
+        // is |W^-1 B c|^2 / 2 = |c|^2 / 2, since W^-1 B = V is orthogonal.
+        let mut prior_beta = 0.0;
+        for ((p, s), c) in self.p.iter().zip(&self.s).zip(&c) {
+            axpy(-s * c, p, &mut self.resid);
+            prior_beta += 0.5 * c * c;
+        }
+        let rss = dot_lanes(&self.resid, &self.resid);
+
+        // The joint density at `beta_hat`, as in `Model::eval`. Its
+        // derivatives with respect to `beta` are zero there, so those with
+        // respect to the other parameters are the collapsed density's.
+        let n_changepoints = inputs.n_changepoints;
+        grad.fill(0.0);
+        let mut seg_grad = vec![0.0; n_changepoints + 1];
+        let mut seg_grad_t = vec![0.0; n_changepoints + 1];
+        let inv_sigma2 = 1.0 / sigma2;
+        for c in 0..=n_changepoints {
+            let (mut sg, mut sgt) = (0.0, 0.0);
+            for i in inputs.segment(c) {
+                let d = -self.resid[i] * inv_sigma2 * self.dtrend[i];
+                sg += d;
+                sgt += d * inputs.t[i];
+            }
+            seg_grad[c] = sg;
+            seg_grad_t[c] = sgt;
+        }
+        trend_gradient(inputs, &seg, &seg_grad, &seg_grad_t, grad);
+        let mut f = (p.k * p.k + p.m * p.m) / 50.0 + 2.0 * sigma2 + prior_beta;
+        grad[K] += p.k / 25.0;
+        grad[M] += p.m / 25.0;
+        for (g, &d) in grad[DELTA..].iter_mut().zip(p.delta) {
+            f += d.abs() * inputs.inv_tau;
+            *g += sign(d) * inputs.inv_tau;
+        }
+        let n = inputs.y.len() as f64;
+        let jacobian = if inputs.jacobian { 1.0 } else { 0.0 };
+        f += n * p.log_sigma + rss / (2.0 * sigma2) - jacobian * p.log_sigma;
+        let mut grad_log_sigma = n + 4.0 * sigma2 - rss / sigma2 - jacobian;
+        // And log(det(H)) / 2, up to a constant.
+        for l in &self.lambda {
+            f += 0.5 * (l / sigma2).ln_1p();
+            grad_log_sigma -= l / (l + sigma2);
+        }
+        grad[DELTA + n_changepoints] = grad_log_sigma;
+
+        (f.is_finite() && grad.iter().all(|g| g.is_finite())).then_some(f)
+    }
+
+    /// A draw of every parameter: those in `x = [k, m, delta,
+    /// log(sigma_obs)]`, and `beta` drawn from its normal given them. The
+    /// coefficients of features that are all zero only have their priors, so
+    /// are drawn from those.
+    fn complete<R: Rng>(&mut self, x: &[f64], rng: &mut R) -> Vec<f64> {
+        let p = self.unpack(x);
+        let sigma2 = (2.0 * p.log_sigma).exp();
+        let (c, _) = self.conditional_mean(&p, sigma2);
+        // beta = B z, where z ~ normal(c, sigma^2 / (Lambda + sigma^2)).
+        let normal = Normal::standard();
+        let z: Vec<f64> = c
+            .iter()
+            .zip(&self.lambda)
+            .map(|(c, l)| c + rng.sample(normal) * (sigma2 / (l + sigma2)).sqrt())
+            .collect();
+        let mut beta: Vec<f64> = self
+            .inputs
+            .beta_precision
+            .iter()
+            .map(|prec| rng.sample(normal) / prec.sqrt())
+            .collect();
+        for (&k, b) in self.features.iter().zip(self.beta(&z)) {
+            beta[k] = b;
+        }
+        let trend = DELTA + self.inputs.n_changepoints;
+        let mut draw = Vec::with_capacity(self.inputs.n_params());
+        draw.extend_from_slice(&x[..trend]);
+        draw.extend(beta);
+        draw.push(x[trend]);
+        draw
+    }
 }
 
 /// Run `run` for each chain, in parallel where there are threads: like
@@ -291,13 +884,17 @@ const DELTA: usize = 2;
 /// changepoint matrix, each evaluation computes each segment's rate and
 /// offset with running sums.
 ///
-/// The likelihood is evaluated in one of two ways:
+/// The likelihood is evaluated in one of three ways:
 ///
 /// - If the mean is linear in the parameters (a linear or flat trend and no
 ///   multiplicative features) the residual sum of squares is a quadratic
 ///   function of them, computed in `O(P^2)` from a QR decomposition of the
 ///   design matrix, where `P` is the number of parameters. This is the
 ///   default Prophet configuration.
+/// - With a linear or flat trend and multiplicative features, the mean is
+///   linear within each trend segment in products of the parameters, so each
+///   segment is projected in the same way, if that's cheaper than the next
+///   option: see [`PerSegment`].
 /// - Otherwise it costs `O(T * K + S)` per evaluation.
 #[derive(Debug, Clone)]
 struct Model<'a> {
@@ -335,21 +932,60 @@ enum Likelihood {
     /// Both terms are sums of squares, so this loses no precision to
     /// cancellation, and it holds even if `D` is rank deficient.
     Projected(Projected),
+    /// Project each trend segment separately, for a linear or flat trend with
+    /// multiplicative features: see [`PerSegment`].
+    PerSegment(PerSegment),
     /// Compute the mean at every point.
     Direct(Direct),
 }
 
+/// The projected likelihood for a linear or flat trend with multiplicative
+/// features.
+///
+/// Within trend segment `c` the mean,
+/// `(rate_c * t + offset_c) * (1 + X_m * beta_m) + X_a * beta_a`, is linear in
+/// `w_c = [rate_c, rate_c * beta_m, offset_c, offset_c * beta_m, beta_a]`,
+/// whose columns are `[t, t * X_m, 1, X_m, X_a]`. So each segment's residual
+/// sum of squares can be projected as in [`Likelihood::Projected`], costing
+/// `O(q^2)` per evaluation for `q` coefficients rather than `O(n_c * K)` for
+/// its `n_c` points. A flat trend is one segment without the `t` columns.
+#[derive(Debug, Clone)]
+struct PerSegment {
+    segments: Vec<Projected>,
+    /// The indices in `beta` of the multiplicative and additive features.
+    multiplicative: Vec<usize>,
+    additive: Vec<usize>,
+    /// Scratch space for `w_c`, and for the gradient with respect to it.
+    w: Vec<f64>,
+    grad_w: Vec<f64>,
+    /// Scratch space for the derivatives with respect to each segment's
+    /// rate and offset.
+    grad_rate: Vec<f64>,
+    grad_offset: Vec<f64>,
+}
+
 /// Data and scratch space for evaluating the likelihood directly.
+///
+/// If few of the rows of the features are distinct, as with sub-daily data
+/// and daily and weekly seasonality, `X * beta` and its derivatives are only
+/// computed at the distinct rows.
 #[derive(Debug, Clone)]
 struct Direct {
-    /// The additive regressors `X[:, k] * s_a[k]` that aren't all zero, as `(k, column)`.
+    /// The additive regressors `X[:, k] * s_a[k]` that aren't all zero, as
+    /// `(k, column)`, at each distinct row.
     additive: Vec<(usize, Vec<f64>)>,
-    /// The multiplicative regressors `X[:, k] * s_m[k]` that aren't all zero, as `(k, column)`.
+    /// The multiplicative regressors `X[:, k] * s_m[k]` that aren't all zero,
+    /// as `(k, column)`, at each distinct row.
     multiplicative: Vec<(usize, Vec<f64>)>,
+    /// The distinct row of each point, unless every row is its own.
+    of_row: Option<Vec<u32>>,
     /// Scratch space: `X_sa * beta`, then d(rss / (2 sigma^2))/d(X_sa * beta).
     xa: Vec<f64>,
     /// Scratch space: `X_sm * beta`, then d(rss / (2 sigma^2))/d(X_sm * beta).
     xm: Vec<f64>,
+    /// Scratch space for `xa` and `xm` at each distinct row, if `of_row` is set.
+    xa_rows: Vec<f64>,
+    xm_rows: Vec<f64>,
 }
 
 /// A view of the parameter vector.
@@ -420,25 +1056,8 @@ impl<'a> Model<'a> {
             *s = n;
         }
 
-        let column = |k: usize, scale: f64| -> Vec<f64> {
-            data.X
-                .iter()
-                .skip(k)
-                .step_by(n_regressors)
-                .map(|x| x * scale)
-                .collect()
-        };
-        let columns = |indicators: &[i32]| -> Vec<(usize, Vec<f64>)> {
-            indicators
-                .iter()
-                .enumerate()
-                .filter(|(_, &s)| s != 0)
-                .map(|(k, &s)| (k, column(k, f64::from(s))))
-                .filter(|(_, col)| col.iter().any(|&x| x != 0.0))
-                .collect()
-        };
-        let additive = columns(&data.s_a);
-        let multiplicative = columns(&data.s_m);
+        let additive = feature_columns(data, &data.s_a);
+        let multiplicative = feature_columns(data, &data.s_m);
 
         let inputs = Inputs {
             y: &data.y,
@@ -460,12 +1079,29 @@ impl<'a> Model<'a> {
         let likelihood = if linear && multiplicative.is_empty() {
             Likelihood::projected(&inputs, &additive)
         } else {
-            Likelihood::Direct(Direct {
-                additive,
-                multiplicative,
-                xa: vec![0.0; n],
-                xm: vec![0.0; n],
-            })
+            let columns: Vec<&[f64]> = additive
+                .iter()
+                .chain(&multiplicative)
+                .map(|(_, column)| column.as_slice())
+                .collect();
+            let k = columns.len();
+            let per_segment =
+                linear.then(|| PerSegment::cost(&inputs, additive.len(), multiplicative.len()));
+            // Only look for distinct rows if they could make the direct
+            // evaluation cheaper, even than the per-segment projection, and
+            // use them if they make it cheaper.
+            let best_case = Direct::cost(n, k, Some(1));
+            let rows = (best_case < Direct::cost(n, k, None)
+                && per_segment.is_none_or(|cost| cost >= best_case))
+            .then(|| DistinctRows::new(&columns, n))
+            .filter(|rows| Direct::cost(n, k, Some(rows.len())) < Direct::cost(n, k, None));
+            let direct = Direct::cost(n, k, rows.as_ref().map(DistinctRows::len));
+            match per_segment {
+                Some(cost) if cost < direct => {
+                    Likelihood::PerSegment(PerSegment::new(&inputs, &additive, &multiplicative))
+                }
+                _ => Likelihood::Direct(Direct::new(n, additive, multiplicative, rows)),
+            }
         };
         Ok(Self { inputs, likelihood })
     }
@@ -482,6 +1118,7 @@ impl<'a> Model<'a> {
         grad.fill(0.0);
         let rss = match &mut self.likelihood {
             Likelihood::Projected(projected) => projected.rss(&x[..inputs.n_theta()], sigma2, grad),
+            Likelihood::PerSegment(per_segment) => per_segment.rss(inputs, &p, sigma2, grad),
             Likelihood::Direct(direct) => direct.rss(inputs, &p, sigma2, grad),
         };
 
@@ -549,9 +1186,17 @@ impl Likelihood {
             d[j * n..(j + 1) * n].copy_from_slice(col);
         }
 
-        // Householder QR, applying the reflections to `y` as we go.
+        Self::Projected(Projected::new(d, n, p, inputs.y))
+    }
+}
+
+impl Projected {
+    /// Project `y` onto the columns of the column-major `n x p` matrix `d`,
+    /// with a Householder QR decomposition, applying the reflections to `y`
+    /// as it goes.
+    fn new(mut d: Vec<f64>, n: usize, p: usize, y: &[f64]) -> Self {
         let rows = n.min(p);
-        let mut y = inputs.y.to_vec();
+        let mut y = y.to_vec();
         let mut r = vec![0.0; rows * p];
         for j in 0..rows {
             let (left, right) = d.split_at_mut((j + 1) * n);
@@ -583,17 +1228,63 @@ impl Likelihood {
         }
         let c0 = dot_lanes(&y[rows..], &y[rows..]);
         y.truncate(rows);
-        Self::Projected(Projected {
+        Self {
             r,
             rows,
             z: y,
             c0,
             resid: vec![0.0; rows],
-        })
+        }
     }
-}
 
-impl Projected {
+    /// The Hessian of the negative log density at `x`, row-major, apart
+    /// from the changepoints' Laplace priors, whose curvature is zero except
+    /// at their kink. Each changepoint gets the precision of its prior
+    /// instead, `1 / (2 tau^2)`, so that changepoints the data says little
+    /// about keep the scale of their prior.
+    fn hessian(&self, inputs: &Inputs<'_>, x: &[f64]) -> Vec<f64> {
+        let p = inputs.n_theta();
+        let n = p + 1;
+        let sigma2 = (2.0 * x[p]).exp();
+        let theta = &x[..p];
+        let mut h = vec![0.0; n * n];
+        // R'R / sigma^2, and the residuals `z - R theta`.
+        let mut rss = self.c0;
+        let mut rt_resid = vec![0.0; p];
+        for i in 0..self.rows {
+            let row = &self.r[i * p..(i + 1) * p];
+            for a in i..p {
+                for b in i..p {
+                    h[a * n + b] += row[a] * row[b] / sigma2;
+                }
+            }
+            let resid = self.z[i] - dot_lanes(&row[i..], &theta[i..]);
+            rss += resid * resid;
+            axpy(resid, &row[i..], &mut rt_resid[i..]);
+        }
+        // The priors: normal(0, 5) on k and m, normal(0, sigmas) on beta,
+        // normal(0, 0.5) on sigma_obs, and the changepoints' stand-in.
+        h[K * n + K] += 1.0 / 25.0;
+        h[M * n + M] += 1.0 / 25.0;
+        for j in 0..inputs.n_changepoints {
+            let d = DELTA + j;
+            h[d * n + d] += 0.5 * inputs.inv_tau * inputs.inv_tau;
+        }
+        for (j, prec) in inputs.beta_precision.iter().enumerate() {
+            let b = DELTA + inputs.n_changepoints + j;
+            h[b * n + b] += prec;
+        }
+        // log(sigma_obs): d/dlog_sigma of -R'(z - R theta) / sigma^2, and
+        // the second derivative of n log_sigma + rss / (2 sigma^2) + 2 sigma^2.
+        for a in 0..p {
+            let v = 2.0 * rt_resid[a] / sigma2;
+            h[a * n + p] = v;
+            h[p * n + a] = v;
+        }
+        h[p * n + p] = 2.0 * rss / sigma2 + 8.0 * sigma2;
+        h
+    }
+
     /// The residual sum of squares at `theta`, adding
     /// d(rss / (2 sigma^2))/d(theta) to `grad`.
     fn rss(&mut self, theta: &[f64], sigma2: f64, grad: &mut [f64]) -> f64 {
@@ -682,25 +1373,268 @@ impl Inputs<'_> {
     }
 }
 
+impl PerSegment {
+    fn new(
+        inputs: &Inputs<'_>,
+        additive: &[(usize, Vec<f64>)],
+        multiplicative: &[(usize, Vec<f64>)],
+    ) -> Self {
+        let linear = inputs.trend_indicator == TrendIndicator::Linear;
+        let q = Self::n_coefficients(inputs, additive.len(), multiplicative.len());
+        let segments: Vec<_> = Self::ranges(inputs)
+            .map(|range| {
+                let n = range.len();
+                let t = &inputs.t[range.clone()];
+                let mut d = Vec::with_capacity(n * q);
+                if linear {
+                    d.extend_from_slice(t);
+                    for (_, x) in multiplicative {
+                        d.extend(t.iter().zip(&x[range.clone()]).map(|(t, x)| t * x));
+                    }
+                }
+                d.resize(d.len() + n, 1.0);
+                for (_, x) in multiplicative.iter().chain(additive) {
+                    d.extend_from_slice(&x[range.clone()]);
+                }
+                Projected::new(d, n, q, &inputs.y[range])
+            })
+            .collect();
+        Self {
+            multiplicative: multiplicative.iter().map(|(k, _)| *k).collect(),
+            additive: additive.iter().map(|(k, _)| *k).collect(),
+            w: vec![0.0; q],
+            grad_w: vec![0.0; q],
+            grad_rate: vec![0.0; segments.len()],
+            grad_offset: vec![0.0; segments.len()],
+            segments,
+        }
+    }
+
+    /// The number of coefficients in each segment, `w_c`.
+    fn n_coefficients(inputs: &Inputs<'_>, n_additive: usize, n_multiplicative: usize) -> usize {
+        let trend = if inputs.trend_indicator == TrendIndicator::Linear {
+            2
+        } else {
+            1
+        };
+        trend * (1 + n_multiplicative) + n_additive
+    }
+
+    /// The points in each segment: all of them for a flat trend.
+    fn ranges<'a>(inputs: &'a Inputs<'_>) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+        let linear = inputs.trend_indicator == TrendIndicator::Linear;
+        let n_segments = if linear { inputs.n_changepoints + 1 } else { 1 };
+        (0..n_segments).map(move |c| {
+            if linear {
+                inputs.segment(c)
+            } else {
+                0..inputs.y.len()
+            }
+        })
+    }
+
+    /// The rough cost of an evaluation, to compare with [`Direct::cost`]:
+    /// `2 q` for each row of each segment's `R`, plus 400 for each segment.
+    /// These costs were fitted to timings of series of 300 to 9,000 points
+    /// with 4 to 46 features.
+    fn cost(inputs: &Inputs<'_>, n_additive: usize, n_multiplicative: usize) -> usize {
+        let q = Self::n_coefficients(inputs, n_additive, n_multiplicative);
+        Self::ranges(inputs)
+            .map(|r| 2 * q * r.len().min(q) + 400)
+            .sum()
+    }
+
+    /// The residual sum of squares, adding d(rss / (2 sigma^2))/d(theta) to `grad`.
+    // Inlining this into `Model::eval` makes `Direct::rss` there about 20%
+    // slower on short series, presumably by changing how LLVM optimizes it.
+    #[inline(never)]
+    fn rss(&mut self, inputs: &Inputs<'_>, p: &Params<'_>, sigma2: f64, grad: &mut [f64]) -> f64 {
+        let linear = inputs.trend_indicator == TrendIndicator::Linear;
+        let seg = inputs.segments(p);
+        let Self {
+            segments,
+            multiplicative,
+            additive,
+            w,
+            grad_w,
+            grad_rate,
+            grad_offset,
+        } = self;
+        // The rate block is empty for a flat trend.
+        let block = 1 + multiplicative.len();
+        let rate_block = if linear { block } else { 0 };
+        let (grad_trend, grad_beta) = grad.split_at_mut(DELTA + inputs.n_changepoints);
+        let mut rss = 0.0;
+        for (c, segment) in segments.iter_mut().enumerate() {
+            let (rate, offset) = (seg.rate[c], seg.offset[c]);
+            let (w_rate, rest) = w.split_at_mut(rate_block);
+            let (w_offset, w_additive) = rest.split_at_mut(block);
+            lift(rate, p.beta, multiplicative, w_rate);
+            lift(offset, p.beta, multiplicative, w_offset);
+            for (w, &k) in w_additive.iter_mut().zip(additive.iter()) {
+                *w = p.beta[k];
+            }
+            grad_w.fill(0.0);
+            rss += segment.rss(w, sigma2, grad_w);
+            let (g_rate, rest) = grad_w.split_at(rate_block);
+            let (g_offset, g_additive) = rest.split_at(block);
+            grad_rate[c] = unlift(rate, p.beta, multiplicative, g_rate, grad_beta);
+            grad_offset[c] = unlift(offset, p.beta, multiplicative, g_offset, grad_beta);
+            for (g, &k) in g_additive.iter().zip(additive.iter()) {
+                grad_beta[k] += g;
+            }
+        }
+        let (grad_k, rest) = grad_trend.split_first_mut().expect("grad has k");
+        let (grad_m, grad_delta) = rest.split_first_mut().expect("grad has m");
+        if linear {
+            linear_trend_gradient(
+                inputs.t_change,
+                grad_rate,
+                grad_offset,
+                grad_k,
+                grad_m,
+                grad_delta,
+            );
+        } else {
+            *grad_m += grad_offset[0];
+        }
+        rss
+    }
+}
+
+/// Write `[s, s * beta[k] for k in multiplicative]` to `w`, unless it's empty.
+fn lift(s: f64, beta: &[f64], multiplicative: &[usize], w: &mut [f64]) {
+    if let Some((first, rest)) = w.split_first_mut() {
+        *first = s;
+        for (w, &k) in rest.iter_mut().zip(multiplicative) {
+            *w = s * beta[k];
+        }
+    }
+}
+
+/// The derivative with respect to `s` given `grad_w`, the gradient with
+/// respect to [`lift`]'s `w`, adding the derivatives with respect to `beta`
+/// to `grad_beta`.
+fn unlift(
+    s: f64,
+    beta: &[f64],
+    multiplicative: &[usize],
+    grad_w: &[f64],
+    grad_beta: &mut [f64],
+) -> f64 {
+    let Some((first, rest)) = grad_w.split_first() else {
+        return 0.0;
+    };
+    let mut grad_s = *first;
+    for (g, &k) in rest.iter().zip(multiplicative) {
+        grad_s += beta[k] * g;
+        grad_beta[k] += s * g;
+    }
+    grad_s
+}
+
+/// Back-propagate the derivatives with respect to each segment's rate and
+/// offset of a linear trend to `k`, `m` and the changepoints.
+fn linear_trend_gradient(
+    t_change: &[f64],
+    grad_rate: &[f64],
+    grad_offset: &[f64],
+    grad_k: &mut f64,
+    grad_m: &mut f64,
+    grad_delta: &mut [f64],
+) {
+    let (mut rate_adj, mut offset_adj) = (0.0, 0.0);
+    for c in (0..grad_rate.len()).rev() {
+        rate_adj += grad_rate[c];
+        offset_adj += grad_offset[c];
+        if c > 0 {
+            grad_delta[c - 1] += rate_adj - t_change[c - 1] * offset_adj;
+        }
+    }
+    *grad_k += rate_adj;
+    *grad_m += offset_adj;
+}
+
 impl Direct {
+    /// Evaluate with the columns `additive` and `multiplicative` of the `n`
+    /// points, at only the distinct `rows` if given.
+    fn new(
+        n: usize,
+        additive: Vec<(usize, Vec<f64>)>,
+        multiplicative: Vec<(usize, Vec<f64>)>,
+        rows: Option<DistinctRows>,
+    ) -> Self {
+        let Some(rows) = rows else {
+            return Self {
+                additive,
+                multiplicative,
+                of_row: None,
+                xa: vec![0.0; n],
+                xm: vec![0.0; n],
+                xa_rows: vec![],
+                xm_rows: vec![],
+            };
+        };
+        let at_rows = |columns: Vec<(usize, Vec<f64>)>| {
+            columns
+                .into_iter()
+                .map(|(k, column)| (k, rows.first.iter().map(|&i| column[i]).collect()))
+                .collect()
+        };
+        Self {
+            additive: at_rows(additive),
+            multiplicative: at_rows(multiplicative),
+            xa: vec![0.0; n],
+            xm: vec![0.0; n],
+            xa_rows: vec![0.0; rows.len()],
+            xm_rows: vec![0.0; rows.len()],
+            of_row: Some(rows.of_row),
+        }
+    }
+
+    /// The rough cost of an evaluation, to compare with [`PerSegment::cost`]:
+    /// `2 K + 10` for each point, or with `n_rows` distinct rows, 20 for each
+    /// point and `2 K` for each distinct row. These costs were fitted to
+    /// timings of series of 300 to 26,000 points with 4 to 14 features.
+    fn cost(n: usize, n_features: usize, n_rows: Option<usize>) -> usize {
+        match n_rows {
+            Some(n_rows) => 20 * n + 2 * n_features * n_rows,
+            None => n * (2 * n_features + 10),
+        }
+    }
+
     /// Compute the residual sum of squares directly, adding
     /// d(rss / (2 sigma^2))/d(theta) to `grad`.
     fn rss(&mut self, inputs: &Inputs<'_>, p: &Params<'_>, sigma2: f64, grad: &mut [f64]) -> f64 {
-        let (t, t_change) = (inputs.t, inputs.t_change);
+        let t = inputs.t;
         let (trend_indicator, n_changepoints) = (inputs.trend_indicator, inputs.n_changepoints);
         let Self {
             additive,
             multiplicative,
+            of_row,
             xa,
             xm,
+            xa_rows,
+            xm_rows,
         } = self;
-        xa.fill(0.0);
+        // `X * beta` at each distinct row, then at each point.
+        let (xa_at, xm_at) = match of_row {
+            Some(_) => (&mut *xa_rows, &mut *xm_rows),
+            None => (&mut *xa, &mut *xm),
+        };
+        xa_at.fill(0.0);
         for (k, col) in additive.iter() {
-            axpy(p.beta[*k], col, xa);
+            axpy(p.beta[*k], col, xa_at);
         }
-        xm.fill(0.0);
+        xm_at.fill(0.0);
         for (k, col) in multiplicative.iter() {
-            axpy(p.beta[*k], col, xm);
+            axpy(p.beta[*k], col, xm_at);
+        }
+        if let Some(of_row) = of_row {
+            for ((xa, xm), &r) in xa.iter_mut().zip(xm.iter_mut()).zip(&*of_row) {
+                *xa = xa_rows[r as usize];
+                *xm = xm_rows[r as usize];
+            }
         }
 
         // y ~ normal(trend .* (1 + X_sm * beta) + X_sa * beta, sigma_obs).
@@ -747,62 +1681,81 @@ impl Direct {
             seg_grad_t[c] = sgt;
         }
 
+        // Sum the derivatives over each distinct row's points.
+        let (xa_at, xm_at) = match of_row {
+            Some(of_row) => {
+                xa_rows.fill(0.0);
+                xm_rows.fill(0.0);
+                for ((xa, xm), &r) in xa.iter().zip(xm.iter()).zip(&*of_row) {
+                    xa_rows[r as usize] += xa;
+                    xm_rows[r as usize] += xm;
+                }
+                (&*xa_rows, &*xm_rows)
+            }
+            None => (&*xa, &*xm),
+        };
         let grad_beta = &mut grad[DELTA + n_changepoints..];
         for (k, col) in additive.iter() {
-            grad_beta[*k] += dot_lanes(col, xa);
+            grad_beta[*k] += dot_lanes(col, xa_at);
         }
         for (k, col) in multiplicative.iter() {
-            grad_beta[*k] += dot_lanes(col, xm);
+            grad_beta[*k] += dot_lanes(col, xm_at);
         }
 
-        // Back-propagate through the per-segment coefficients.
-        let (grad_k, rest) = grad
-            .split_first_mut()
-            .expect("grad has at least 3 elements");
-        let (grad_m, rest) = rest
-            .split_first_mut()
-            .expect("grad has at least 3 elements");
-        let grad_delta = &mut rest[..n_changepoints];
-        match trend_indicator {
-            TrendIndicator::Flat => *grad_m += seg_grad.iter().sum::<f64>(),
-            TrendIndicator::Linear => {
-                let (mut rate_adj, mut offset_adj) = (0.0, 0.0);
-                for c in (0..=n_changepoints).rev() {
-                    rate_adj += seg_grad_t[c];
-                    offset_adj += seg_grad[c];
-                    if c > 0 {
-                        grad_delta[c - 1] += rate_adj - t_change[c - 1] * offset_adj;
-                    }
-                }
-                *grad_k += rate_adj;
-                *grad_m += offset_adj;
-            }
-            TrendIndicator::Logistic => {
-                // Adjoints of each segment's rate and offset.
-                let mut rate_adj: Vec<f64> = (0..=n_changepoints)
-                    .map(|c| seg_grad_t[c] - seg.offset[c] * seg_grad[c])
-                    .collect();
-                let mut offset_adj: Vec<f64> = (0..=n_changepoints)
-                    .map(|c| -seg.rate[c] * seg_grad[c])
-                    .collect();
-                for j in (0..n_changepoints).rev() {
-                    // offset[j + 1] = offset[j] + gamma, where
-                    // gamma = (t_change[j] - offset[j]) * (1 - rate[j] / rate[j + 1]).
-                    let gamma_adj = offset_adj[j + 1];
-                    let dist = t_change[j] - seg.offset[j];
-                    let (r0, r1) = (seg.rate[j], seg.rate[j + 1]);
-                    offset_adj[j] += gamma_adj * (r0 / r1);
-                    rate_adj[j] -= gamma_adj * dist / r1;
-                    rate_adj[j + 1] += gamma_adj * dist * r0 / (r1 * r1);
-                    // rate[j + 1] = rate[j] + delta[j].
-                    grad_delta[j] += rate_adj[j + 1];
-                    rate_adj[j] += rate_adj[j + 1];
-                }
-                *grad_k += rate_adj[0];
-                *grad_m += offset_adj[0];
-            }
-        }
+        trend_gradient(inputs, &seg, &seg_grad, &seg_grad_t, grad);
         rss
+    }
+}
+
+/// Back-propagate the derivatives of the objective with respect to the
+/// trend's linear predictor (for a logistic trend, the argument of the
+/// inverse logit), summed over each segment's points (`seg_grad`) and
+/// weighted by each point's `t` (`seg_grad_t`), to `k`, `m` and the
+/// changepoints, adding them to `grad`.
+fn trend_gradient(
+    inputs: &Inputs<'_>,
+    seg: &Segments,
+    seg_grad: &[f64],
+    seg_grad_t: &[f64],
+    grad: &mut [f64],
+) {
+    let (t_change, n_changepoints) = (inputs.t_change, inputs.n_changepoints);
+    let (grad_k, rest) = grad
+        .split_first_mut()
+        .expect("grad has at least 3 elements");
+    let (grad_m, rest) = rest
+        .split_first_mut()
+        .expect("grad has at least 3 elements");
+    let grad_delta = &mut rest[..n_changepoints];
+    match inputs.trend_indicator {
+        TrendIndicator::Flat => *grad_m += seg_grad.iter().sum::<f64>(),
+        TrendIndicator::Linear => {
+            linear_trend_gradient(t_change, seg_grad_t, seg_grad, grad_k, grad_m, grad_delta);
+        }
+        TrendIndicator::Logistic => {
+            // Adjoints of each segment's rate and offset.
+            let mut rate_adj: Vec<f64> = (0..=n_changepoints)
+                .map(|c| seg_grad_t[c] - seg.offset[c] * seg_grad[c])
+                .collect();
+            let mut offset_adj: Vec<f64> = (0..=n_changepoints)
+                .map(|c| -seg.rate[c] * seg_grad[c])
+                .collect();
+            for j in (0..n_changepoints).rev() {
+                // offset[j + 1] = offset[j] + gamma, where
+                // gamma = (t_change[j] - offset[j]) * (1 - rate[j] / rate[j + 1]).
+                let gamma_adj = offset_adj[j + 1];
+                let dist = t_change[j] - seg.offset[j];
+                let (r0, r1) = (seg.rate[j], seg.rate[j + 1]);
+                offset_adj[j] += gamma_adj * (r0 / r1);
+                rate_adj[j] -= gamma_adj * dist / r1;
+                rate_adj[j + 1] += gamma_adj * dist * r0 / (r1 * r1);
+                // rate[j + 1] = rate[j] + delta[j].
+                grad_delta[j] += rate_adj[j + 1];
+                rate_adj[j] += rate_adj[j + 1];
+            }
+            *grad_k += rate_adj[0];
+            *grad_m += offset_adj[0];
+        }
     }
 }
 
@@ -874,6 +1827,9 @@ const MIN_ZOOM_RANGE: f64 = 1e-16;
 /// Stan-based optimizers in this crate.
 struct Settings {
     history_size: usize,
+    /// Whether to optimize the changepoints' rate adjustments as [`Split`]
+    /// does. Only `NativeOptimizer::optimize` reads this.
+    split_delta: bool,
     init_alpha: f64,
     tol_obj: f64,
     tol_rel_obj: f64,
@@ -887,6 +1843,7 @@ impl Settings {
     fn new(opts: &OptimizeOpts) -> Self {
         Self {
             history_size: opts.history_size.unwrap_or(5) as usize,
+            split_delta: opts.split_delta.unwrap_or(false),
             init_alpha: opts.init_alpha.unwrap_or(1e-3),
             tol_obj: opts.tol_obj.unwrap_or(1e-12),
             tol_rel_obj: opts.tol_rel_obj.unwrap_or(1e4),
@@ -895,6 +1852,145 @@ impl Settings {
             tol_param: opts.tol_param.unwrap_or(1e-8),
             max_iter: opts.iter.unwrap_or(2000) as usize,
         }
+    }
+
+    /// The settings for fitting `data`: as [`Settings::new`], except that for
+    /// a logistic trend with at least 10,000 points, L-BFGS keeps 40 updates
+    /// rather than Stan's 5 and splits the changepoints' rate adjustments as
+    /// [`Split`] does, unless `opts` says otherwise.
+    ///
+    /// Such fits are badly conditioned: the curvature along the seasonality
+    /// coefficients and the trend's offset grows with the number of points,
+    /// while some combinations of the changepoint rates are nearly flat. Five
+    /// updates cannot capture that, so L-BFGS crawls, often until the
+    /// iteration limit, well short of the optimum. With 40 it takes about a
+    /// fifth of the evaluations and gets closer. Splitting the rate
+    /// adjustments saves more evaluations still, and rescues the rare fits
+    /// that stop at the kink in their prior far short of the optimum.
+    ///
+    /// Elsewhere neither pays. The other trends evaluate quickly, as do
+    /// shorter series, so the longer history's bookkeeping costs more than
+    /// the iterations it saves, and on short histories the closer optimum
+    /// that either finds tends to forecast worse.
+    fn for_data(opts: &OptimizeOpts, data: &Data) -> Self {
+        let mut settings = Self::new(opts);
+        if data.trend_indicator == TrendIndicator::Logistic && data.T >= 10_000 {
+            settings.history_size = opts.history_size.map_or(40, |h| h as usize);
+            settings.split_delta = opts.split_delta.unwrap_or(true);
+        }
+        settings
+    }
+}
+
+/// Where a changepoint's rate adjustment starts at 0, the value both of
+/// [`Split`]'s parameters for it start at, rather than 0 itself, where their
+/// gradient is 0, so L-BFGS would never move them.
+const SPLIT_START: f64 = 0.1;
+
+/// The changepoints' rate adjustments `delta` as `u² - v²`, with the term
+/// `|delta| / tau` of their Laplace prior in the objective replaced by
+/// `(u² + v²) / tau`.
+///
+/// That term has a kink at 0, where many of the adjustments sit at the
+/// optimum. L-BFGS assumes a smooth objective, so it estimates the curvature
+/// poorly near the kink, and on long logistic fits it sometimes stops, on its
+/// test of the relative gradient, far short of the optimum, as Stan's does.
+/// The replacement is smooth, with the same optimum: for a given `delta`,
+/// `u² + v²` is smallest, at `|delta|`, where one of `u` and `v` is 0.
+///
+/// It wraps an objective with parameters `[k, m, delta[0..s], ..]`, and has
+/// parameters `[k, m, u[0..s], v[0..s], ..]`.
+struct Split {
+    /// The number of changepoints.
+    s: usize,
+    /// `1 / tau`.
+    inv_tau: f64,
+}
+
+impl Split {
+    fn new(inputs: &Inputs<'_>) -> Self {
+        Self {
+            s: inputs.n_changepoints,
+            inv_tau: inputs.inv_tau,
+        }
+    }
+
+    /// Minimize `func`, an objective of the original parameters, with L-BFGS
+    /// over the split ones, from `x0`. Returns the original parameters.
+    fn minimize<F>(&self, func: &mut F, x0: &[f64], settings: &Settings) -> Result<Vec<f64>, Error>
+    where
+        F: FnMut(&[f64], &mut [f64]) -> Option<f64>,
+    {
+        let (mut x, mut g) = (Vec::new(), Vec::new());
+        let mut split = |xs: &[f64], gs: &mut [f64]| self.eval(func, xs, gs, &mut x, &mut g);
+        let xs = minimize(&mut split, self.lift(x0, SPLIT_START), settings)?;
+        self.lower_into(&xs, &mut x);
+        Ok(x)
+    }
+
+    /// The split parameters at the original ones, `x`, with `u` and `v` both
+    /// `c` where `delta` is 0.
+    fn lift(&self, x: &[f64], c: f64) -> Vec<f64> {
+        let (head, rest) = x.split_at(DELTA);
+        let (delta, tail) = rest.split_at(self.s);
+        let mut xs = Vec::with_capacity(x.len() + self.s);
+        xs.extend_from_slice(head);
+        xs.extend(
+            delta
+                .iter()
+                .map(|&d| if d >= 0.0 { (d + c * c).sqrt() } else { c }),
+        );
+        xs.extend(
+            delta
+                .iter()
+                .map(|&d| if d >= 0.0 { c } else { (c * c - d).sqrt() }),
+        );
+        xs.extend_from_slice(tail);
+        xs
+    }
+
+    /// Write the original parameters at the split ones, `xs`, into `x`.
+    fn lower_into(&self, xs: &[f64], x: &mut Vec<f64>) {
+        let (head, rest) = xs.split_at(DELTA);
+        let (u, rest) = rest.split_at(self.s);
+        let (v, tail) = rest.split_at(self.s);
+        x.clear();
+        x.extend_from_slice(head);
+        x.extend(u.iter().zip(v).map(|(u, v)| u * u - v * v));
+        x.extend_from_slice(tail);
+    }
+
+    /// The split objective at `xs`, from `func`, the objective of the
+    /// original parameters, writing its gradient into `gs`. `x` and `g` are
+    /// scratch space.
+    fn eval<F>(
+        &self,
+        func: &mut F,
+        xs: &[f64],
+        gs: &mut [f64],
+        x: &mut Vec<f64>,
+        g: &mut Vec<f64>,
+    ) -> Option<f64>
+    where
+        F: FnMut(&[f64], &mut [f64]) -> Option<f64>,
+    {
+        self.lower_into(xs, x);
+        g.clear();
+        g.resize(x.len(), 0.0);
+        let mut f = func(x, g)?;
+        let s = self.s;
+        let (u, v) = xs[DELTA..DELTA + 2 * s].split_at(s);
+        gs[..DELTA].copy_from_slice(&g[..DELTA]);
+        for j in 0..s {
+            let d = x[DELTA + j];
+            f += (u[j] * u[j] + v[j] * v[j] - d.abs()) * self.inv_tau;
+            // The derivative with respect to `delta` without the prior's term.
+            let smooth = g[DELTA + j] - sign(d) * self.inv_tau;
+            gs[DELTA + j] = 2.0 * u[j] * (smooth + self.inv_tau);
+            gs[DELTA + s + j] = 2.0 * v[j] * (self.inv_tau - smooth);
+        }
+        gs[DELTA + 2 * s..].copy_from_slice(&g[DELTA + s..]);
+        (f.is_finite() && gs.iter().all(|g| g.is_finite())).then_some(f)
     }
 }
 
@@ -1341,6 +2437,7 @@ where
 mod test {
     use super::*;
     use crate::positive_float::PositiveFloat;
+    use augurs_testing::{assert_all_close, assert_approx_eq};
 
     /// Deterministic pseudo-random numbers in `[-1, 1)`.
     fn noise(n: usize, seed: u64) -> Vec<f64> {
@@ -1361,7 +2458,10 @@ mod test {
 
     /// Test data, with multiplicative features only if `multiplicative`.
     fn data(trend_indicator: TrendIndicator, multiplicative: bool) -> Data {
-        let n = 60;
+        data_with_len(trend_indicator, multiplicative, 60)
+    }
+
+    fn data_with_len(trend_indicator: TrendIndicator, multiplicative: bool, n: usize) -> Data {
         let n_regressors = 4;
         let t: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
         let y: Vec<f64> = t
@@ -1392,6 +2492,38 @@ mod test {
             sigmas: vec![pf(10.0), pf(1.0), pf(0.5), pf(3.0)],
             tau: pf(0.05),
         }
+    }
+
+    /// Logistic fits with at least 10,000 points keep a longer history and
+    /// split `delta`, unless the options say otherwise.
+    #[test]
+    fn long_logistic_fit_settings() {
+        let settings = |trend, n, opts: &OptimizeOpts| {
+            let settings = Settings::for_data(opts, &data_with_len(trend, false, n));
+            (settings.history_size, settings.split_delta)
+        };
+        let defaults = OptimizeOpts::default();
+        assert_eq!(
+            settings(TrendIndicator::Logistic, 10_000, &defaults),
+            (40, true)
+        );
+        assert_eq!(
+            settings(TrendIndicator::Logistic, 9_999, &defaults),
+            (5, false)
+        );
+        assert_eq!(
+            settings(TrendIndicator::Linear, 10_000, &defaults),
+            (5, false)
+        );
+        let explicit = OptimizeOpts::default()
+            .with_history_size(7)
+            .with_split_delta(false);
+        assert_eq!(
+            settings(TrendIndicator::Logistic, 10_000, &explicit),
+            (7, false)
+        );
+        let split = OptimizeOpts::default().with_split_delta(true);
+        assert_eq!(settings(TrendIndicator::Linear, 60, &split), (5, true));
     }
 
     /// `[k, m, delta[0..3], beta[0..4], log(sigma_obs)]`, keeping deltas away
@@ -1435,6 +2567,506 @@ mod test {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn hessian_matches_finite_differences() {
+        for trend in [TrendIndicator::Linear, TrendIndicator::Flat] {
+            let data = data(trend, false);
+            let mut model = Model::new(&data, true).unwrap();
+            let Likelihood::Projected(projected) = &model.likelihood else {
+                panic!("{trend:?} should be projected");
+            };
+            let hessian = projected.hessian(&model.inputs, &X);
+            let n = X.len();
+            let (mut lo, mut hi) = (vec![0.0; n], vec![0.0; n]);
+            for j in 0..n {
+                let h = 1e-6;
+                let (mut x_lo, mut x_hi) = (X.to_vec(), X.to_vec());
+                x_lo[j] -= h;
+                x_hi[j] += h;
+                model.eval(&x_lo, &mut lo).unwrap();
+                model.eval(&x_hi, &mut hi).unwrap();
+                for i in 0..n {
+                    let mut fd = (hi[i] - lo[i]) / (2.0 * h);
+                    // The changepoints' prior precision stands in for the
+                    // Laplace prior's curvature, which is zero away from 0.
+                    if i == j && (DELTA..DELTA + 3).contains(&i) {
+                        fd += 0.5 / (0.05 * 0.05);
+                    }
+                    let actual = hessian[i * n + j];
+                    assert!(
+                        (fd - actual).abs() <= 1e-4 * fd.abs().max(1.0),
+                        "{trend:?}, ({i}, {j}): analytic {actual} vs numeric {fd}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whitened_gradient_matches_finite_differences() {
+        let linear = data(TrendIndicator::Linear, false);
+        let mut model = Model::new(&linear, true).unwrap();
+        let whitening = Whitening::new(&model, &X).unwrap();
+        let mut theta = vec![0.0; X.len()];
+        let mut potential = |phi: &[f64], g: &mut [f64]| {
+            whitening.theta(phi, &mut theta);
+            let f = model.eval(&theta, g).unwrap();
+            whitening.gradient(g);
+            f
+        };
+        let phi = whitening.phi(&X);
+        let mut back = vec![0.0; X.len()];
+        whitening.theta(&phi, &mut back);
+        assert_all_close(&back, &X);
+        let mut grad = vec![0.0; X.len()];
+        potential(&phi, &mut grad);
+        let mut scratch = vec![0.0; X.len()];
+        for i in 0..X.len() {
+            let h = 1e-6;
+            let (mut lo, mut hi) = (phi.clone(), phi.clone());
+            lo[i] -= h;
+            hi[i] += h;
+            let fd = (potential(&hi, &mut scratch) - potential(&lo, &mut scratch)) / (2.0 * h);
+            assert!(
+                (fd - grad[i]).abs() <= 1e-5 * fd.abs().max(1.0),
+                "param {i}: analytic {} vs numeric {fd}",
+                grad[i],
+            );
+        }
+        // Only projected likelihoods are whitened.
+        let logistic = data(TrendIndicator::Logistic, false);
+        assert!(Whitening::new(&Model::new(&logistic, true).unwrap(), &X).is_none());
+    }
+
+    /// `beta`'s conditional precision `H` and mean `beta_hat` at the
+    /// parameters `x` (with any `beta`), computed directly from the data.
+    fn conditional_beta(
+        data: &Data,
+        model: &Model<'_>,
+        x: &[f64],
+    ) -> (nalgebra::DMatrix<f64>, nalgebra::DVector<f64>) {
+        let inputs = &model.inputs;
+        let p = inputs.unpack(x);
+        let sigma2 = (2.0 * p.log_sigma).exp();
+        let (n, k) = (inputs.y.len(), inputs.n_regressors);
+        let xa =
+            nalgebra::DMatrix::from_fn(n, k, |i, j| data.X[i * k + j] * f64::from(data.s_a[j]));
+        let resid = nalgebra::DVector::from_iterator(
+            n,
+            inputs.y.iter().zip(inputs.trend(&p)).map(|(y, t)| y - t),
+        );
+        let h = xa.transpose() * &xa / sigma2
+            + nalgebra::DMatrix::from_diagonal(&nalgebra::DVector::from_column_slice(
+                &inputs.beta_precision,
+            ));
+        let beta_hat = h
+            .clone()
+            .cholesky()
+            .unwrap()
+            .solve(&(xa.transpose() * resid / sigma2));
+        (h, beta_hat)
+    }
+
+    /// The collapsed density is the joint density at `beta`'s conditional
+    /// mean, divided by the square root of the determinant of its
+    /// conditional precision, up to a constant.
+    #[test]
+    fn collapsed_density_integrates_out_beta() {
+        // Only a logistic trend with only additive features is collapsed.
+        for (trend, multiplicative) in [
+            (TrendIndicator::Logistic, true),
+            (TrendIndicator::Linear, false),
+        ] {
+            let data = data(trend, multiplicative);
+            assert!(Collapsed::new(&data, &Model::new(&data, true).unwrap()).is_none());
+        }
+        // Nor one whose features aren't finite, or whose QR decomposition
+        // overflows.
+        for x in [f64::INFINITY, 1e200] {
+            let mut infinite = data(TrendIndicator::Logistic, false);
+            infinite.X[0] = x;
+            assert!(Collapsed::new(&infinite, &Model::new(&infinite, true).unwrap()).is_none());
+        }
+
+        let data = data(TrendIndicator::Logistic, false);
+        let mut model = Model::new(&data, true).unwrap();
+        let mut collapsed = Collapsed::new(&data, &model).unwrap();
+        let log_det_prior: f64 = model.inputs.beta_precision.iter().map(|p| p.ln()).sum();
+        let mut joint = X.to_vec();
+        for log_sigma in [-1.5, 0.5] {
+            joint[9] = log_sigma;
+            let x = [&joint[..5], &joint[9..]].concat();
+            let (h, beta_hat) = conditional_beta(&data, &model, &joint);
+            joint[5..9].copy_from_slice(beta_hat.as_slice());
+            let mut joint_grad = vec![0.0; joint.len()];
+            let f_joint = model.eval(&joint, &mut joint_grad).unwrap();
+            // `beta_hat` maximizes the joint density.
+            assert_all_close(&joint_grad[5..9], &[0.0; 4]);
+            let mut grad = vec![0.0; x.len()];
+            let f = collapsed.eval(&x, &mut grad).unwrap();
+            let log_det = 2.0 * h.cholesky().unwrap().l().diagonal().map(f64::ln).sum();
+            assert_approx_eq!(f, f_joint + 0.5 * (log_det - log_det_prior), 1e-9);
+
+            let mut scratch = vec![0.0; x.len()];
+            for i in 0..x.len() {
+                let step = 1e-6;
+                let (mut lo, mut hi) = (x.clone(), x.clone());
+                lo[i] -= step;
+                hi[i] += step;
+                let fd = (collapsed.eval(&hi, &mut scratch).unwrap()
+                    - collapsed.eval(&lo, &mut scratch).unwrap())
+                    / (2.0 * step);
+                assert!(
+                    (fd - grad[i]).abs() <= 1e-5 * fd.abs().max(1.0),
+                    "log_sigma = {log_sigma}, param {i}: analytic {} vs numeric {fd}",
+                    grad[i],
+                );
+            }
+        }
+    }
+
+    /// Draws of `beta` given the other parameters have its conditional mean
+    /// and covariance, and the coefficients of features that are all zero
+    /// are drawn from their priors.
+    #[test]
+    fn collapsed_draws_beta_from_its_conditional() {
+        let mut data = data(TrendIndicator::Logistic, false);
+        for row in data.X.as_chunks_mut::<4>().0 {
+            row[2] = 0.0;
+        }
+        let model = Model::new(&data, true).unwrap();
+        let mut collapsed = Collapsed::new(&data, &model).unwrap();
+        let x = [&X[..5], &X[9..]].concat();
+        let (h, beta_hat) = conditional_beta(&data, &model, &X);
+        // Whiten the draws of the other coefficients by `H`, so they should
+        // be independent standard normals; and scale the third's by its prior.
+        let active = [0, 1, 3];
+        let h = h.select_rows(&active).select_columns(&active);
+        let l = h.cholesky().unwrap().l();
+        let mut rng = StdRng::seed_from_u64(1);
+        let n_draws = 4000;
+        let mut z = nalgebra::DMatrix::zeros(4, n_draws);
+        for d in 0..n_draws {
+            let draw = collapsed.complete(&x, &mut rng);
+            assert_eq!([&draw[..5], &draw[9..]].concat(), x);
+            let diff = nalgebra::DVector::from_iterator(
+                3,
+                active.iter().map(|&k| draw[5 + k] - beta_hat[k]),
+            );
+            z.view_mut((0, d), (3, 1))
+                .copy_from(&(l.transpose() * diff));
+            z[(3, d)] = draw[7] / 0.5;
+        }
+        let mean = z.column_mean();
+        let centered = &z - &mean * nalgebra::RowDVector::from_element(n_draws, 1.0);
+        let cov = &centered * centered.transpose() / (n_draws - 1) as f64;
+        // About 5 standard errors.
+        for i in 0..4 {
+            assert!(mean[i].abs() < 0.08, "mean {i}: {}", mean[i]);
+            for j in 0..4 {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (cov[(i, j)] - expected).abs() < 0.1,
+                    "cov {i}, {j}: {}",
+                    cov[(i, j)]
+                );
+            }
+        }
+    }
+
+    /// Prophet's initial `k` and `m` come from the first and last
+    /// observations, which here the daily seasonality puts below 1% of the
+    /// cap, so they're 0.05 and 94, far from the trend's 6 and 0.5: chains
+    /// starting there don't reach it during warmup. Fitting `k` and `m` with
+    /// the rate adjustments held at zero finds it, and so do all the chains.
+    #[test]
+    fn sample_finds_logistic_trend_far_from_init() {
+        let (n, n_changepoints) = (240, 25);
+        let t: Vec<f64> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
+        let x: Vec<f64> = (0..n)
+            .flat_map(|i| {
+                let a = 2.0 * std::f64::consts::PI * i as f64 / 24.0;
+                [a.sin(), a.cos(), (2.0 * a).sin(), (2.0 * a).cos()]
+            })
+            .collect();
+        let y = t
+            .iter()
+            .zip(noise(n, 3))
+            .enumerate()
+            .map(|(i, (t, e))| inv_logit(6.0 * (t - 0.5)) - 2.0 * x[4 * i + 1] + 0.05 * e)
+            .collect();
+        let data = Data {
+            T: n as i32,
+            y,
+            t,
+            cap: vec![1.0; n],
+            S: n_changepoints as i32,
+            t_change: (1..=n_changepoints)
+                .map(|j| 0.8 * j as f64 / (n_changepoints + 1) as f64)
+                .collect(),
+            trend_indicator: TrendIndicator::Logistic,
+            K: 4,
+            s_a: vec![1; 4],
+            s_m: vec![0; 4],
+            X: x,
+            sigmas: vec![pf(10.0); 4],
+            tau: pf(0.05),
+        };
+        // Prophet's `logistic_growth_init` with both observations at 1% of
+        // the cap: it raises the first ratio by 5% to separate them.
+        let (l0, l1) = (104.0_f64.ln(), 99.0_f64.ln());
+        let init = InitialParams {
+            k: l0 - l1,
+            m: l0 / (l0 - l1),
+            delta: vec![0.0; n_changepoints],
+            beta: vec![0.0; 4],
+            sigma_obs: pf(1.0),
+        };
+        let model = Model::new(&data, true).unwrap();
+        let x0 = initial_point(&init, &model.inputs).unwrap();
+        let start = Collapsed::new(&data, &model).unwrap().start(&x0);
+        assert!(
+            (start[K] - 6.0).abs() < 0.2 && (start[M] - 0.5).abs() < 0.05,
+            "started at k = {}, m = {}",
+            start[K],
+            start[M]
+        );
+
+        let opts = SampleOpts {
+            warmup: Some(150),
+            samples: Some(100),
+            seed: Some(1),
+            ..Default::default()
+        };
+        let draws = NativeOptimizer::new().sample(&init, &data, &opts).unwrap();
+        for (chain, k) in draws.k.chunks(100).enumerate() {
+            let mean = k.iter().sum::<f64>() / 100.0;
+            assert!((mean - 6.0).abs() < 0.5, "chain {chain}'s mean k is {mean}");
+        }
+
+        // Started from `init`, none of the chains finds it.
+        let opts = opts.with_disperse_starts(false);
+        let draws = NativeOptimizer::new().sample(&init, &data, &opts).unwrap();
+        for (chain, k) in draws.k.chunks(100).enumerate() {
+            let mean = k.iter().sum::<f64>() / 100.0;
+            assert!((mean - 6.0).abs() > 1.0, "chain {chain}'s mean k is {mean}");
+        }
+    }
+
+    /// `X W` is decomposed without forming `W X'X W`, whose entries here all
+    /// round to `2^57`, as for two equal columns. The data identify the
+    /// difference of the coefficients, though: given `sigma_obs = 1 / 16`, the
+    /// conditional variance of `(beta_1 - beta_2) / sqrt(2)` is `1 / 257`
+    /// rather than its prior's 1.
+    #[test]
+    fn collapsed_resolves_poorly_conditioned_designs() {
+        let big = 2.0_f64.powi(28);
+        let data = Data {
+            T: 2,
+            y: vec![0.5; 2],
+            t: vec![0.0, 1.0],
+            cap: vec![1.0; 2],
+            S: 1,
+            t_change: vec![0.5],
+            trend_indicator: TrendIndicator::Logistic,
+            K: 2,
+            s_a: vec![1; 2],
+            s_m: vec![0; 2],
+            X: vec![big, big + 1.0, big, big - 1.0],
+            sigmas: vec![pf(1.0); 2],
+            tau: pf(0.05),
+        };
+        let collapsed = Collapsed::new(&data, &Model::new(&data, true).unwrap()).unwrap();
+        // `u' B diag(sigma^2 / (lambda + sigma^2)) B' u`.
+        let sigma2 = 1.0 / 256.0;
+        let variance: f64 = (0..2)
+            .map(|j| {
+                let ub = (collapsed.b[2 * j] - collapsed.b[2 * j + 1]) / 2.0_f64.sqrt();
+                ub * ub * sigma2 / (collapsed.lambda[j] + sigma2)
+            })
+            .sum();
+        assert!((variance * 257.0 - 1.0).abs() < 1e-6, "{variance}");
+    }
+
+    /// With two equal columns, `(beta_1 - beta_2) / sqrt(2)` is standard
+    /// normal given every other parameter: the data can't tell the two
+    /// coefficients apart, so only the prior speaks to their difference.
+    /// That has to hold whatever the columns' scale, even with a small
+    /// `sigma_obs`, which amplifies rounding along that direction.
+    #[test]
+    fn collapsed_keeps_the_prior_on_unidentified_directions() {
+        for (scale, shape) in [(1.0, [1.0; 3]), (1e12, [1.0; 3]), (1e12, [0.3, -1.1, 0.7])] {
+            let x: Vec<f64> = shape.iter().flat_map(|v| [v * scale; 2]).collect();
+            let data = Data {
+                T: 3,
+                y: vec![1.0; 3],
+                t: vec![0.0, 0.5, 1.0],
+                cap: vec![1.0; 3],
+                S: 1,
+                t_change: vec![0.5],
+                trend_indicator: TrendIndicator::Logistic,
+                K: 2,
+                s_a: vec![1; 2],
+                s_m: vec![0; 2],
+                X: x,
+                sigmas: vec![pf(1.0); 2],
+                tau: pf(0.05),
+            };
+            let model = Model::new(&data, true).unwrap();
+            let mut collapsed = Collapsed::new(&data, &model).unwrap();
+            // k, m, delta and log(sigma_obs).
+            let point = [1.0, 0.5, 0.0, 1e-4_f64.ln()];
+            let mut rng = StdRng::seed_from_u64(1);
+            let n_draws = 2000;
+            let z: Vec<f64> = (0..n_draws)
+                .map(|_| {
+                    let draw = collapsed.complete(&point, &mut rng);
+                    (draw[3] - draw[4]) / 2.0_f64.sqrt()
+                })
+                .collect();
+            let mean = z.iter().sum::<f64>() / n_draws as f64;
+            let sd =
+                (z.iter().map(|z| (z - mean).powi(2)).sum::<f64>() / (n_draws - 1) as f64).sqrt();
+            // About 5 standard errors.
+            assert!(
+                mean.abs() < 0.12,
+                "scale {scale}, shape {shape:?}: mean {mean}"
+            );
+            assert!(
+                (sd - 1.0).abs() < 0.08,
+                "scale {scale}, shape {shape:?}: sd {sd}"
+            );
+        }
+    }
+
+    /// With more parameters than the sampler sets up dense matrices for, it
+    /// neither whitens the model nor integrates out `beta`.
+    #[test]
+    fn no_dense_matrices_for_many_parameters() {
+        let k = MAX_DENSE + 1;
+        for trend in [TrendIndicator::Linear, TrendIndicator::Logistic] {
+            let mut data = data(trend, false);
+            let n = data.y.len();
+            data.K = k as i32;
+            data.s_a = vec![1; k];
+            data.s_m = vec![0; k];
+            data.X = noise(n * k, 2);
+            data.sigmas = vec![pf(1.0); k];
+            let model = Model::new(&data, true).unwrap();
+            let x0 = vec![0.0; model.inputs.n_params()];
+            assert!(Whitening::new(&model, &x0).is_none());
+            assert!(Collapsed::new(&data, &model).is_none());
+        }
+    }
+
+    #[test]
+    fn per_segment_is_used_for_long_segments() {
+        let uses_per_segment = |trend, n| {
+            let data = data_with_len(trend, true, n);
+            let model = Model::new(&data, false).unwrap();
+            matches!(model.likelihood, Likelihood::PerSegment(_))
+        };
+        for trend in [TrendIndicator::Linear, TrendIndicator::Flat] {
+            assert!(!uses_per_segment(trend, 20), "{trend:?}");
+            assert!(uses_per_segment(trend, 3000), "{trend:?}");
+        }
+        assert!(!uses_per_segment(TrendIndicator::Logistic, 3000));
+    }
+
+    #[test]
+    fn direct_matches_at_distinct_rows() {
+        for trend in [
+            TrendIndicator::Linear,
+            TrendIndicator::Logistic,
+            TrendIndicator::Flat,
+        ] {
+            // Repeat the first 6 rows of the features.
+            let mut data = data(trend, true);
+            let first = data.X[..6 * 4].to_vec();
+            for (i, row) in data.X.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                row.copy_from_slice(&first[(i % 6) * 4..][..4]);
+            }
+            let n = data.y.len();
+            let (add, mult) = (
+                feature_columns(&data, &data.s_a),
+                feature_columns(&data, &data.s_m),
+            );
+            let columns: Vec<&[f64]> = add.iter().chain(&mult).map(|(_, c)| c.as_slice()).collect();
+            let rows = DistinctRows::new(&columns, n);
+            assert_eq!(rows.len(), 6);
+            let mut model = Model::new(&data, true).unwrap();
+            let all = Direct::new(n, add.clone(), mult.clone(), None);
+            let distinct = Direct::new(n, add, mult, Some(rows));
+            model.likelihood = Likelihood::Direct(all);
+            let mut expected = vec![0.0; X.len()];
+            let f_expected = model.eval(&X, &mut expected).unwrap();
+            model.likelihood = Likelihood::Direct(distinct);
+            let mut actual = vec![0.0; X.len()];
+            let f_actual = model.eval(&X, &mut actual).unwrap();
+            // Only the derivatives with respect to `beta` are summed in a
+            // different order.
+            assert_eq!(f_actual.to_bits(), f_expected.to_bits(), "{trend:?}");
+            for (a, e) in actual.iter().zip(&expected) {
+                assert!(
+                    (a - e).abs() < 1e-12 * e.abs().max(1.0),
+                    "{trend:?}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn per_segment_matches_direct() {
+        for (trend, additive, short_segments) in [
+            (TrendIndicator::Linear, false, false),
+            (TrendIndicator::Linear, true, false),
+            (TrendIndicator::Linear, true, true),
+            (TrendIndicator::Flat, false, false),
+            (TrendIndicator::Flat, true, false),
+        ] {
+            let mut data = data(trend, true);
+            if !additive {
+                data.s_a = vec![0; 4];
+                data.s_m = vec![1; 4];
+            }
+            if short_segments {
+                // Segments of 12, 1, 0 and 47 points, so two have fewer
+                // points than coefficients.
+                data.t_change = vec![0.2, 0.205, 0.21];
+            }
+            let n = data.y.len();
+            let (add, mult) = (
+                feature_columns(&data, &data.s_a),
+                feature_columns(&data, &data.s_m),
+            );
+            let mut model = Model::new(&data, true).unwrap();
+            let per_segment = PerSegment::new(&model.inputs, &add, &mult);
+            let direct = Direct::new(n, add, mult, None);
+            let mut x = X.to_vec();
+            for _ in 0..2 {
+                model.likelihood = Likelihood::Direct(direct.clone());
+                let mut expected = vec![0.0; x.len()];
+                let f_expected = model.eval(&x, &mut expected).unwrap();
+                model.likelihood = Likelihood::PerSegment(per_segment.clone());
+                let mut actual = vec![0.0; x.len()];
+                let f_actual = model.eval(&x, &mut actual).unwrap();
+                let msg = format!("{trend:?}, additive={additive}, short={short_segments}");
+                assert!(
+                    (f_actual - f_expected).abs() < 1e-9 * f_expected.abs(),
+                    "{msg}: {f_actual} vs {f_expected}"
+                );
+                for (a, e) in actual.iter().zip(&expected) {
+                    assert!(
+                        (a - e).abs() < 1e-8 * e.abs().max(1.0),
+                        "{msg}: {actual:?} vs {expected:?}"
+                    );
+                }
+                // And at a point with larger, negative effects.
+                x.iter_mut().for_each(|x| *x *= -2.0);
             }
         }
     }
@@ -1531,6 +3163,74 @@ mod test {
                      L-BFGS reached {f_lbfgs} but Newton {f_newton}"
                 );
             }
+        }
+    }
+
+    /// The split objective is the original one where one of each `u` and
+    /// `v` is 0, and its gradient is right everywhere.
+    #[test]
+    fn split_matches_original() {
+        let data = data(TrendIndicator::Logistic, false);
+        let mut model = Model::new(&data, false).unwrap();
+        let split = Split::new(&model.inputs);
+        let s = split.s;
+        let mut func = |x: &[f64], g: &mut [f64]| model.eval(x, g);
+        let (mut x, mut g) = (Vec::new(), Vec::new());
+        let n = X.len() + s;
+        let mut grad = vec![0.0; n];
+        let xs = split.lift(&X, 0.0);
+        let f = split
+            .eval(&mut func, &xs, &mut grad, &mut x, &mut g)
+            .unwrap();
+        let mut orig = vec![0.0; X.len()];
+        assert_approx_eq!(f, func(&X, &mut orig).unwrap(), 1e-9);
+        split.lower_into(&xs, &mut x);
+        assert!(x.iter().zip(X).all(|(a, b)| (a - b).abs() < 1e-12), "{x:?}");
+
+        let xs = split.lift(&X, 0.3);
+        split
+            .eval(&mut func, &xs, &mut grad, &mut x, &mut g)
+            .unwrap();
+        let mut scratch = vec![0.0; n];
+        for i in 0..n {
+            let h = 1e-6;
+            let (mut lo, mut hi) = (xs.clone(), xs.clone());
+            lo[i] -= h;
+            hi[i] += h;
+            let mut eval = |p: &[f64]| {
+                split
+                    .eval(&mut func, p, &mut scratch, &mut x, &mut g)
+                    .unwrap()
+            };
+            let fd = (eval(&hi) - eval(&lo)) / (2.0 * h);
+            assert!(
+                (fd - grad[i]).abs() <= 1e-5 * fd.abs().max(1.0),
+                "param {i}: analytic {} vs numeric {fd}",
+                grad[i]
+            );
+        }
+    }
+
+    /// L-BFGS over the split parameters should reach an optimum about as good
+    /// as L-BFGS over the original ones.
+    #[test]
+    fn split_minimize_matches_lbfgs() {
+        for trend in [TrendIndicator::Logistic, TrendIndicator::Linear] {
+            let data = data(trend, false);
+            let mut model = Model::new(&data, false).unwrap();
+            let split = Split::new(&model.inputs);
+            let mut f = |x: &[f64], g: &mut [f64]| model.eval(x, g);
+            let mut x0 = vec![0.0; X.len()];
+            x0[0] = 0.5;
+            let settings = Settings::new(&Default::default());
+            let x_lbfgs = minimize(&mut f, x0.clone(), &settings).unwrap();
+            let x_split = split.minimize(&mut f, &x0, &settings).unwrap();
+            let mut g = vec![0.0; X.len()];
+            let (f_lbfgs, f_split) = (f(&x_lbfgs, &mut g).unwrap(), f(&x_split, &mut g).unwrap());
+            assert!(
+                f_split <= f_lbfgs + 1e-4 * f_lbfgs.abs(),
+                "{trend:?}: L-BFGS reached {f_lbfgs} but split {f_split}"
+            );
         }
     }
 
@@ -1748,6 +3448,14 @@ mod test {
         let range = train.y.iter().copied().fold(f64::NEG_INFINITY, f64::max)
             - train.y.iter().copied().fold(f64::INFINITY, f64::min);
         for (name, opts, expected) in cases {
+            // Logistic fits are far more sensitive to rounding: scaling the
+            // features by 1 + 1e-14 moves the daily logistic forecasts
+            // anywhere from 0.1% to 1.3% of the range away from Python's.
+            let tolerance = if opts.growth == GrowthType::Logistic {
+                2.0 * tolerance
+            } else {
+                tolerance
+            };
             let mut train = train.clone();
             let mut predict = PredictionData::new(test.ds.clone());
             if opts.growth == GrowthType::Logistic {
@@ -1821,7 +3529,7 @@ mod test_stan {
     use super::*;
     use crate::{
         testdata::daily_univariate_ts, wasmstan::WasmstanOptimizer, FeatureMode, GrowthType,
-        Prophet, ProphetOptions,
+        Prophet, ProphetOptions, TrainingData,
     };
 
     type Call = (InitialParams, Data, OptimizedParams);
@@ -1841,6 +3549,20 @@ mod test_stan {
             *self.1.lock().unwrap() = Some((init.clone(), data.clone(), out.clone()));
             Ok(out)
         }
+    }
+
+    /// A week of 5-minute data with daily seasonality.
+    fn five_minute() -> TrainingData {
+        let n = 7 * 288;
+        let ds = (0..n).map(|i| 1_700_000_000 + 300 * i as i64).collect();
+        let y = (0..n)
+            .map(|i| {
+                let day = i as f64 / 288.0;
+                (100.0 + day) * (1.0 + 0.2 * (day * std::f64::consts::TAU).sin())
+                    + 3.0 * (i as f64 * 1.7).sin()
+            })
+            .collect();
+        TrainingData::new(ds, y).unwrap()
     }
 
     fn pack(p: &OptimizedParams) -> Vec<f64> {
@@ -1892,6 +3614,15 @@ mod test_stan {
                     ..Default::default()
                 },
                 data.clone(),
+            ),
+            // Long enough to project each trend segment separately.
+            (
+                "multiplicative, 5-minute",
+                ProphetOptions {
+                    seasonality_mode: FeatureMode::Multiplicative,
+                    ..Default::default()
+                },
+                five_minute(),
             ),
         ];
         for (name, opts, data) in cases {
