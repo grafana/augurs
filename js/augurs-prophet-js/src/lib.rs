@@ -365,9 +365,10 @@ pub struct SampleOptions {
     /// The number of chains, run one after another. Defaults to 4.
     #[tsify(optional)]
     pub chains: Option<u32>,
-    /// The random seed of the sampler. Defaults to a random one.
+    /// The random seed of the sampler, as in Rust and Python. Defaults to a
+    /// random one.
     #[tsify(optional)]
-    pub seed: Option<u32>,
+    pub seed: Option<u64>,
     /// The average acceptance statistic that step size adaptation aims for,
     /// between 0 and 1. Defaults to 0.8.
     #[tsify(optional)]
@@ -395,7 +396,7 @@ impl SampleOptions {
             .with_chains(self.chains.unwrap_or(4))
             .with_warmup(half)
             .with_samples(half);
-        opts.seed = self.seed.map(Into::into);
+        opts.seed = self.seed;
         opts.adapt_delta = self.adapt_delta;
         opts.max_treedepth = self.max_treedepth;
         opts.disperse_starts = self.disperse_starts;
