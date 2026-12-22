@@ -36,9 +36,10 @@ Speedup against cmdstan, as a geometric mean over cases:
 | MCMC 300 | 14 | 202× | 19–1251× | 171× | 16× |
 | **all** | 82 | **41×** | 5–1251× | 15× | 26× |
 
-- **Forecasts:** augurs' forecasts are as close to cmdstan's as cmdstan's own refits are to each other. Two cases are above the noise floor from a single refit (see [All cases](#all-cases)). Over 10 perturbations (`noise.py`), cmdstan moves its own forecast:
+- **Point forecasts:** this compares `yhat` only, not intervals: the largest difference from cmdstan's over the horizon, as a percentage of y's range. The noise floor is one cmdstan refit, on y × (1 + 1e-12 u), or with another seed for MCMC. `augurs.Prophet` is further from cmdstan than that refit in 40 of the 82 cases. `summ.py` counts a case as disagreeing when its gap is above 2 × the refit's gap + 0.5% of the range, and two cases are (see [All cases](#all-cases)). So on these series the point forecasts agree to within that tolerance, except for those two. Over 10 perturbations (`noise.py`), cmdstan moves its own forecast:
   - by 0.11–0.87% on M4 H32 with the default config, where augurs is at 0.82%;
   - by 0.55–11.1% on augurs' daily example with US holidays, where augurs is at 2.56%.
+- **MCMC covers linear trends only.** Every MCMC case uses the default model, so these results say nothing about logistic posteriors or how intervals compare.
 - **MCMC on augurs' daily example:** forecasts differ by 13× the range between two cmdstan seeds, so those gaps mean little. cmdstan's chains haven't converged there (see [MCMC diagnostics](#mcmc-diagnostics)).
 - **Logistic timings vary.** Changing y by 1e-12 moves the logistic fit on 90 days of 5-minute data between 38 and 55 ms with `augurs.Prophet`, and between 60 and 85 ms with the backend.
 - **cmdstan fails on the 1-day series with MCMC.** prophet 1.6.0's `CmdStanPyBackend.sampling` flattens a single-column `beta` to 1-D, and its `len(s) < 2` check looks at the shape from before, so `predict` fails when the model has one feature column. Both augurs variants handle it.
