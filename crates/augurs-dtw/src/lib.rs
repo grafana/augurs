@@ -250,6 +250,9 @@ impl<T: Distance + Send + Sync> Dtw<T> {
 
     /// Compute the distance between two sequences under Dynamic Time Warping.
     ///
+    /// This is infinite if there's no path between them, because one is empty or
+    /// contains a NaN. In the second case it's capped at `max_distance`, if set.
+    ///
     /// # Example
     /// ```
     /// use augurs_dtw::Dtw;
@@ -285,7 +288,7 @@ impl<T: Distance + Send + Sync> Dtw<T> {
         // https://www.cs.ucr.edu/~eamonn/UCRsuite.html
         let m = outer.len();
         let n = inner.len();
-        let max_window = self.window.map_or(m, |w| w.max(m - n));
+        let max_window = self.window.map_or(m, |w| w.clamp(m - n, m));
         let max_distance_transformed = self.max_distance.map(|d| self.distance_fn.distance(d, 0.0));
 
         // The rows of the band hold up to `2 * max_window + 1` cells. The extra cell at the
@@ -301,14 +304,14 @@ impl<T: Distance + Send + Sync> Dtw<T> {
         let mut left = 0.0;
         let mut last = 0;
 
-        for (i, &t_i) in outer.iter().enumerate() {
+        for (i, &outer_i) in outer.iter().enumerate() {
             let k = max_window.saturating_sub(i);
             let lower = i.saturating_sub(max_window);
             let upper = usize::min(n - 1, i + max_window);
 
             // Slices of the same length, so the innermost loop has no bounds checks.
             let len = upper - lower + 1;
-            let s = &inner[lower..][..len];
+            let inner = &inner[lower..][..len];
             let diagonal = &prev_cost[k..][..len];
             let above = &prev_cost[k + 1..][..len];
             let row = &mut cost[k..][..len];
@@ -318,7 +321,7 @@ impl<T: Distance + Send + Sync> Dtw<T> {
                 // A NaN distance, from a NaN or infinite value, becomes infinite: no path
                 // can go through this cell. That keeps NaNs out of the costs, so that
                 // `min` doesn't need to handle them.
-                let dist = min(self.distance_fn.distance(s[j], t_i), f64::INFINITY);
+                let dist = min(self.distance_fn.distance(inner[j], outer_i), f64::INFINITY);
                 left = dist + min(above[j], min(left, diagonal[j]));
                 row[j] = left;
                 min_cost = min(min_cost, left);
@@ -655,7 +658,7 @@ mod test {
             for len_t in 1..12_usize {
                 let s: Vec<f64> = (0..len_s).map(|_| next() * 20.0 - 10.0).collect();
                 let t: Vec<f64> = (0..len_t).map(|_| next() * 20.0 - 10.0).collect();
-                for window in [None, Some(0), Some(1), Some(2), Some(5), Some(20)] {
+                for window in [None, Some(0), Some(1), Some(2), Some(5), Some(usize::MAX)] {
                     let mut dtw = Dtw::euclidean();
                     if let Some(window) = window {
                         dtw = dtw.with_window(window);
@@ -667,6 +670,14 @@ mod test {
                         (actual - expected).abs() <= 1e-9 * expected.abs().max(1.0),
                         "len_s={len_s} len_t={len_t} window={window:?}: expected {expected}, got {actual}\ns={s:?}\nt={t:?}"
                     );
+                    for max_distance in [actual / 2.0, actual * 2.0] {
+                        dtw.max_distance = Some(max_distance);
+                        let expected = actual.min(max_distance);
+                        assert!(
+                            (dtw.distance(&s, &t) - expected).abs() <= 1e-9 * expected.max(1.0),
+                            "len_s={len_s} len_t={len_t} window={window:?} max_distance={max_distance}"
+                        );
+                    }
                 }
             }
         }
