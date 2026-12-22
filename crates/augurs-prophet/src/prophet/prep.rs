@@ -941,14 +941,12 @@ impl<O> Prophet<O> {
                 n_changepoints = hist_size.saturating_sub(1);
             }
             if n_changepoints > 0 {
-                // Place changepoints evenly through those dates.
-                // let step = ((hist_size - 1) as f64 / (n_changepoints + 1) as f64).round();
-                // let cp_indices = (0..(hist_size - 1)).step_by(step as usize);
-                let cp_indices = (0..(n_changepoints + 1)).map(|i| {
-                    let num_steps = n_changepoints as f64; // note: don't add one since we don't include
-                                                           // the last point.
-                    (i as f64 / num_steps * (hist_size - 1) as f64).round() as usize
-                });
+                // Place changepoints evenly through those dates, as Prophet's
+                // `np.linspace(0, hist_size - 1, n_changepoints + 1).round()`
+                // does: the same arithmetic, and halves rounded to even.
+                let step = (hist_size - 1) as f64 / n_changepoints as f64;
+                let cp_indices =
+                    (0..(n_changepoints + 1)).map(|i| (i as f64 * step).round_ties_even() as usize);
                 cp_indices.map(|i| ds[i]).skip(1).collect()
             } else {
                 vec![]
