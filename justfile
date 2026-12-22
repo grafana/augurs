@@ -60,6 +60,7 @@ build-pyaugurs:
 # Run Python tests
 test-pyaugurs: build-pyaugurs
   cd crates/pyaugurs && uv run pytest tests/ -v
+  cd crates/pyaugurs && PYTHONPATH=tests uv run pytest -p prophet_suite -p no:cacheprovider "$(uv run python -c 'import os, prophet; print(os.path.join(os.path.dirname(prophet.__file__), "tests"))')" --backend AUGURS
 
 watch:
   bacon

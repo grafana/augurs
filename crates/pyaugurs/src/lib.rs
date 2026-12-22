@@ -115,5 +115,7 @@ fn augurs(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(seasons::seasonalities, m)?)?;
     m.add_class::<prophet::Prophet>()?;
     m.add_function(wrap_pyfunction!(prophet::optimize_prophet, m)?)?;
+    m.add_class::<prophet::ProphetBackend>()?;
+    m.add_function(wrap_pyfunction!(prophet::register_prophet_backend, m)?)?;
     Ok(())
 }

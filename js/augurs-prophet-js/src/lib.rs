@@ -28,7 +28,8 @@ const OPTIMIZER_FUNCTION: &'static str = r#"
  *
  * The `@bsull/augurs-prophet-wasmstan` package provides an `optimizer` which
  * runs Stan compiled to WebAssembly instead, but it is deprecated, and will be
- * removed once the built-in optimizer supports sampling.
+ * removed in a future release. Unlike the built-in optimizer, it can't sample
+ * with MCMC (`mcmcSamples`).
  *
  * @param init - The initial parameters for the optimization.
  * @param data - JSON representation of the data for the optimization.
@@ -123,6 +124,7 @@ impl augurs_prophet::Optimizer for JsOptimizer {
 pub struct Prophet {
     inner: augurs_prophet::Prophet<Arc<dyn Optimizer>>,
     level: Option<f64>,
+    mcmc_samples: u32,
 }
 
 #[wasm_bindgen]
@@ -130,25 +132,39 @@ impl Prophet {
     /// Create a new Prophet model.
     #[wasm_bindgen(constructor)]
     pub fn new(opts: Option<Options>) -> Result<Prophet, JsError> {
+        let opts = opts.unwrap_or_default();
+        let mcmc_samples = opts.mcmc_samples.unwrap_or(0);
         let (optimizer, opts): (Arc<dyn Optimizer>, augurs_prophet::OptProphetOptions) =
-            opts.unwrap_or_default().try_into()?;
+            opts.try_into()?;
         let level = opts.interval_width.map(Into::into);
         Ok(Self {
             inner: augurs_prophet::Prophet::new(opts.into(), optimizer),
             level,
+            mcmc_samples,
         })
     }
 
     /// Fit the model to some training data.
+    ///
+    /// With `mcmcSamples`, this samples with MCMC, and `opts` is unused.
     #[wasm_bindgen]
     pub fn fit(
         &mut self,
         data: TrainingData,
         opts: Option<OptimizeOptions>,
     ) -> Result<(), JsError> {
+        let data = data.try_into()?;
+        if self.mcmc_samples > 0 {
+            // As in Prophet: 4 chains, each with half the samples as warmup.
+            let half = self.mcmc_samples / 2;
+            let opts = augurs_prophet::SampleOpts::default()
+                .with_warmup(half)
+                .with_samples(half);
+            return Ok(self.inner.fit_mcmc(data, opts)?);
+        }
         Ok(self
             .inner
-            .fit(data.try_into()?, opts.map(Into::into).unwrap_or_default())?)
+            .fit(data, opts.map(Into::into).unwrap_or_default())?)
     }
 
     /// Predict using the model.
@@ -398,21 +414,21 @@ impl From<&augurs_prophet::optimizer::OptimizeOpts> for OptimizeOptions {
 
 impl From<OptimizeOptions> for augurs_prophet::optimizer::OptimizeOpts {
     fn from(opts: OptimizeOptions) -> Self {
-        Self {
-            algorithm: opts.algorithm.map(Into::into),
-            seed: opts.seed,
-            chain: opts.chain,
-            init_alpha: opts.init_alpha,
-            tol_obj: opts.tol_obj,
-            tol_rel_obj: opts.tol_rel_obj,
-            tol_grad: opts.tol_grad,
-            tol_rel_grad: opts.tol_rel_grad,
-            tol_param: opts.tol_param,
-            history_size: opts.history_size,
-            iter: opts.iter,
-            jacobian: opts.jacobian,
-            refresh: opts.refresh,
-        }
+        let mut o = Self::default();
+        o.algorithm = opts.algorithm.map(Into::into);
+        o.seed = opts.seed;
+        o.chain = opts.chain;
+        o.init_alpha = opts.init_alpha;
+        o.tol_obj = opts.tol_obj;
+        o.tol_rel_obj = opts.tol_rel_obj;
+        o.tol_grad = opts.tol_grad;
+        o.tol_rel_grad = opts.tol_rel_grad;
+        o.tol_param = opts.tol_param;
+        o.history_size = opts.history_size;
+        o.iter = opts.iter;
+        o.jacobian = opts.jacobian;
+        o.refresh = opts.refresh;
+        o
     }
 }
 
@@ -1126,11 +1142,19 @@ pub struct Options {
 
     /// The proportion of the history to consider for potential changepoints.
     ///
-    /// Not used if `changepoints` is provided.
+    /// Not used if `changepoints` or `changepointWindow` is provided.
     ///
     /// Defaults to `0.8` for the first 80% of the data.
     #[tsify(optional)]
     pub changepoint_range: Option<f64>,
+
+    /// The first and last timestamps, inclusive, between which to place
+    /// potential changepoints, instead of the first `changepointRange` of
+    /// the history.
+    ///
+    /// Not used if `changepoints` is provided.
+    #[tsify(optional, type = "[TimestampSeconds, TimestampSeconds]")]
+    pub changepoint_window: Option<(TimestampSeconds, TimestampSeconds)>,
 
     /// How to fit yearly seasonality.
     ///
@@ -1179,14 +1203,23 @@ pub struct Options {
     #[tsify(optional)]
     pub changepoint_prior_scale: Option<f64>,
 
-    /// How to perform parameter estimation.
-    ///
-    /// When [`EstimationMode::Mle`] or [`EstimationMode::Map`]
-    /// are used then no MCMC samples are taken.
+    /// How to perform parameter estimation, unless `mcmcSamples` is set.
     ///
     /// Defaults to [`EstimationMode::Mle`].
     #[tsify(optional)]
     pub estimation: Option<EstimationMode>,
+
+    /// If positive, fit the model with MCMC sampling instead of optimizing
+    /// it, as Prophet does: 4 chains, each with `mcmcSamples / 2` warmup
+    /// iterations and `mcmcSamples / 2` draws. Then the seasonalities,
+    /// holidays and regressors get uncertainty intervals too.
+    ///
+    /// Only the built-in optimizer can sample. In WebAssembly the chains
+    /// run one after another.
+    ///
+    /// Defaults to `0`.
+    #[tsify(optional)]
+    pub mcmc_samples: Option<u32>,
 
     /// The width of the uncertainty intervals.
     ///
@@ -1221,7 +1254,7 @@ pub struct Options {
     /// components model, unless overridden in each individual
     /// holiday's input.
     ///
-    /// Defaults to `100.0`.
+    /// Defaults to `10.0`, as in Prophet.
     #[tsify(optional)]
     pub holidays_prior_scale: Option<f64>,
 
@@ -1250,47 +1283,47 @@ impl TryFrom<Options> for (Arc<dyn Optimizer>, augurs_prophet::OptProphetOptions
                 };
                 Arc::new(JsOptimizer { func: val.into() })
             };
-        let opts = augurs_prophet::OptProphetOptions {
-            growth: value.growth.map(Into::into),
-            changepoints: value.changepoints,
-            n_changepoints: value.n_changepoints,
-            changepoint_range: value.changepoint_range.map(TryInto::try_into).transpose()?,
-            yearly_seasonality: value
-                .yearly_seasonality
-                .map(TryInto::try_into)
-                .transpose()?,
-            weekly_seasonality: value
-                .weekly_seasonality
-                .map(TryInto::try_into)
-                .transpose()?,
-            daily_seasonality: value.daily_seasonality.map(TryInto::try_into).transpose()?,
-            seasonality_mode: value.seasonality_mode.map(Into::into),
-            seasonality_prior_scale: value
-                .seasonality_prior_scale
-                .map(TryInto::try_into)
-                .transpose()?,
-            changepoint_prior_scale: value
-                .changepoint_prior_scale
-                .map(TryInto::try_into)
-                .transpose()?,
-            estimation: value.estimation.map(Into::into),
-            interval_width: value.interval_width.map(TryInto::try_into).transpose()?,
-            uncertainty_samples: value.uncertainty_samples,
-            scaling: value.scaling.map(Into::into),
-            holidays: value
-                .holidays
-                .map(|x| {
-                    x.into_iter()
-                        .map(|(k, v)| Ok((k, v.try_into()?)))
-                        .collect::<Result<_, JsError>>()
-                })
-                .transpose()?,
-            holidays_prior_scale: value
-                .holidays_prior_scale
-                .map(TryInto::try_into)
-                .transpose()?,
-            holidays_mode: value.holidays_mode.map(TryInto::try_into).transpose()?,
-        };
+        let mut opts = augurs_prophet::OptProphetOptions::default();
+        opts.growth = value.growth.map(Into::into);
+        opts.changepoints = value.changepoints;
+        opts.n_changepoints = value.n_changepoints;
+        opts.changepoint_range = value.changepoint_range.map(TryInto::try_into).transpose()?;
+        opts.changepoint_window = value.changepoint_window;
+        opts.yearly_seasonality = value
+            .yearly_seasonality
+            .map(TryInto::try_into)
+            .transpose()?;
+        opts.weekly_seasonality = value
+            .weekly_seasonality
+            .map(TryInto::try_into)
+            .transpose()?;
+        opts.daily_seasonality = value.daily_seasonality.map(TryInto::try_into).transpose()?;
+        opts.seasonality_mode = value.seasonality_mode.map(Into::into);
+        opts.seasonality_prior_scale = value
+            .seasonality_prior_scale
+            .map(TryInto::try_into)
+            .transpose()?;
+        opts.changepoint_prior_scale = value
+            .changepoint_prior_scale
+            .map(TryInto::try_into)
+            .transpose()?;
+        opts.estimation = value.estimation.map(Into::into);
+        opts.interval_width = value.interval_width.map(TryInto::try_into).transpose()?;
+        opts.uncertainty_samples = value.uncertainty_samples;
+        opts.scaling = value.scaling.map(Into::into);
+        opts.holidays = value
+            .holidays
+            .map(|x| {
+                x.into_iter()
+                    .map(|(k, v)| Ok((k, v.try_into()?)))
+                    .collect::<Result<_, JsError>>()
+            })
+            .transpose()?;
+        opts.holidays_prior_scale = value
+            .holidays_prior_scale
+            .map(TryInto::try_into)
+            .transpose()?;
+        opts.holidays_mode = value.holidays_mode.map(TryInto::try_into).transpose()?;
         Ok((optimizer, opts))
     }
 }
@@ -1383,11 +1416,7 @@ impl From<Scaling> for augurs_prophet::Scaling {
     }
 }
 
-/// How to do parameter estimation.
-///
-/// Note: for now, only MLE/MAP estimation is supported, i.e. there
-/// is no support for MCMC sampling. This will be added in the future!
-/// The enum will be marked as `non_exhaustive` until that point.
+/// How to do parameter estimation. For MCMC sampling, set `mcmcSamples`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default, Deserialize, Tsify)]
 #[serde(rename_all = "camelCase")]
 #[tsify(from_wasm_abi, type_prefix = "Prophet")]
@@ -1397,12 +1426,6 @@ pub enum EstimationMode {
     Mle,
     /// Use MAP estimation.
     Map,
-    // This is not yet implemented. We need to add a new `Sampler` trait and
-    // implement it, then handle the different number outputs when predicting,
-    // before this can be enabled.
-    // /// Do full Bayesian inference with the specified number of MCMC samples.
-    //
-    // Mcmc(u32),
 }
 
 impl From<EstimationMode> for augurs_prophet::EstimationMode {
@@ -1457,11 +1480,36 @@ pub struct HolidayOccurrence {
     /// The end of the holiday, as a Unix timestamp in seconds.
     #[tsify(type = "TimestampSeconds")]
     pub end: TimestampSeconds,
+    /// Also include this many days before the occurrence, as a number
+    /// that is zero or negative: `-1` includes the day before.
+    ///
+    /// Each day of the window gets its own effect, as in Prophet.
+    /// Defaults to `0`.
+    #[tsify(optional)]
+    pub lower_window: Option<i32>,
+    /// Also include this many days after the occurrence, as a number that
+    /// is zero or positive: `1` includes the day after.
+    ///
+    /// Each day of the window gets its own effect, as in Prophet.
+    /// Defaults to `0`.
+    #[tsify(optional)]
+    pub upper_window: Option<i32>,
 }
 
-impl From<HolidayOccurrence> for augurs_prophet::HolidayOccurrence {
-    fn from(value: HolidayOccurrence) -> Self {
-        Self::new(value.start, value.end)
+impl TryFrom<HolidayOccurrence> for augurs_prophet::HolidayOccurrence {
+    type Error = JsError;
+
+    fn try_from(value: HolidayOccurrence) -> Result<Self, Self::Error> {
+        let lower = value.lower_window.unwrap_or(0);
+        let upper = value.upper_window.unwrap_or(0);
+        let (Ok(days_before), Ok(days_after)) =
+            (u32::try_from(-i64::from(lower)), u32::try_from(upper))
+        else {
+            return Err(JsError::new(
+                "Holiday lowerWindow must be <= 0 and upperWindow must be >= 0",
+            ));
+        };
+        Ok(Self::new(value.start, value.end).with_window(days_before, days_after))
     }
 }
 
@@ -1482,7 +1530,12 @@ impl TryFrom<Holiday> for augurs_prophet::Holiday {
     type Error = JsError;
 
     fn try_from(value: Holiday) -> Result<Self, Self::Error> {
-        let mut holiday = Self::new(value.occurrences.into_iter().map(|x| x.into()).collect());
+        let occurrences = value
+            .occurrences
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()?;
+        let mut holiday = Self::new(occurrences);
         if let Some(prior_scale) = value.prior_scale {
             holiday = holiday.with_prior_scale(prior_scale.try_into()?);
         }

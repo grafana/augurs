@@ -2,12 +2,14 @@
 use std::num::NonZeroU32;
 
 use crate::{
-    positive_float::PositiveFloat, prophet::prep::ONE_DAY_IN_SECONDS_INT, TimestampSeconds,
+    positive_float::PositiveFloat, prophet::prep::ONE_DAY_IN_SECONDS_INT, ProphetOptions,
+    TimestampSeconds,
 };
 
 /// The mode of a seasonality, regressor, or holiday.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum FeatureMode {
     /// Additive mode.
     #[default]
@@ -46,13 +48,40 @@ pub enum FeatureMode {
 pub struct HolidayOccurrence {
     pub(crate) start: TimestampSeconds,
     pub(crate) end: TimestampSeconds,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) days_before: u32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) days_after: u32,
 }
 
 impl HolidayOccurrence {
     /// Create a new holiday occurrence with the given
     /// start and end timestamp.
     pub fn new(start: TimestampSeconds, end: TimestampSeconds) -> Self {
-        Self { start, end }
+        Self {
+            start,
+            end,
+            days_before: 0,
+            days_after: 0,
+        }
+    }
+
+    /// Extend the holiday to the given number of days before and after
+    /// this occurrence.
+    ///
+    /// Each day of the window gets its own feature, so the model can learn
+    /// a different effect for, say, Christmas Eve and Christmas Day. This is
+    /// Prophet's `lower_window` and `upper_window`: `days_before` is
+    /// `-lower_window`.
+    pub fn with_window(mut self, days_before: u32, days_after: u32) -> Self {
+        self.days_before = days_before;
+        self.days_after = days_after;
+        self
+    }
+
+    /// The days of the window, relative to this occurrence.
+    pub(crate) fn offsets(&self) -> std::ops::RangeInclusive<i32> {
+        -(self.days_before as i32)..=self.days_after as i32
     }
 
     /// Create a new holiday encompassing midnight on the day
@@ -96,15 +125,14 @@ impl HolidayOccurrence {
     /// [lmu]: https://docs.rs/chrono/latest/chrono/struct.FixedOffset.html#method.local_minus_utc
     pub fn for_day_in_tz(day: TimestampSeconds, utc_offset_seconds: i32) -> Self {
         let day = floor_day(day, utc_offset_seconds);
-        Self {
-            start: day,
-            end: day + ONE_DAY_IN_SECONDS_INT,
-        }
+        Self::new(day, day + ONE_DAY_IN_SECONDS_INT)
     }
 
-    /// Check if the given timestamp is within this occurrence.
-    pub(crate) fn contains(&self, ds: TimestampSeconds) -> bool {
-        self.start <= ds && ds < self.end
+    /// Check if the given timestamp is within this occurrence, moved by
+    /// `offset` days.
+    pub(crate) fn contains(&self, ds: TimestampSeconds, offset: i32) -> bool {
+        let shift = TimestampSeconds::from(offset) * ONE_DAY_IN_SECONDS_INT;
+        self.start + shift <= ds && ds < self.end + shift
     }
 }
 
@@ -143,6 +171,7 @@ fn floor_day(ds: TimestampSeconds, offset: i32) -> TimestampSeconds {
 /// Whether or not to standardize a regressor.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum Standardize {
     /// Automatically determine whether to standardize.
     ///
@@ -205,6 +234,12 @@ pub struct Regressor {
     pub(crate) mode: FeatureMode,
     pub(crate) prior_scale: Option<PositiveFloat>,
     pub(crate) standardize: Standardize,
+    /// The options of a model to forecast the regressor with, if any.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub(crate) predictor: Option<Box<ProphetOptions>>,
 }
 
 impl Regressor {
@@ -233,9 +268,30 @@ impl Regressor {
         self
     }
 
+    /// Set whether the regressor is additive or multiplicative.
+    pub fn with_mode(mut self, mode: FeatureMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
     /// Set whether to standardize this regressor.
     pub fn with_standardize(mut self, standardize: Standardize) -> Self {
         self.standardize = standardize;
+        self
+    }
+
+    /// Forecast this regressor with its own Prophet model, as Prophet's
+    /// `regressor_predictor` does, so that predictions don't need its
+    /// future values.
+    ///
+    /// Fitting also fits a model with these options to the regressor's
+    /// values in the training data. Predicting then takes the regressor's
+    /// values after the history from that model's forecast, replacing any
+    /// given, and its uncertainty intervals include the forecast's
+    /// uncertainty. Before the end of the history, values not given come
+    /// from the training data.
+    pub fn with_predictor(mut self, opts: ProphetOptions) -> Self {
+        self.predictor = Some(Box::new(opts));
         self
     }
 }

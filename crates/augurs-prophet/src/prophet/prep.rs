@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroU32,
 };
 
@@ -58,6 +58,7 @@ pub(super) enum ComponentName {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct ComponentColumns {
     pub(super) additive: Vec<i32>,
     pub(super) multiplicative: Vec<i32>,
@@ -139,6 +140,8 @@ pub(super) enum FeatureName {
     Holiday {
         /// The name of the holiday.
         name: String,
+        /// The day of the holiday's window, relative to the holiday.
+        offset: i32,
     },
     Dummy,
 }
@@ -179,6 +182,27 @@ impl FeaturesFrame {
     }
 }
 
+/// The column of holiday features for `name`'s day `offset`, keyed by
+/// Prophet's name for it.
+fn holiday_column<'a>(
+    columns: &'a mut BTreeMap<String, (FeatureName, Vec<f64>, PositiveFloat)>,
+    name: &str,
+    offset: i32,
+    len: usize,
+    prior_scale: PositiveFloat,
+) -> &'a mut Vec<f64> {
+    let sign = if offset >= 0 { '+' } else { '-' };
+    let key = format!("{name}_delim_{sign}{}", offset.unsigned_abs());
+    let feature = FeatureName::Holiday {
+        name: name.to_string(),
+        offset,
+    };
+    &mut columns
+        .entry(key)
+        .or_insert_with(|| (feature, vec![0.0; len], prior_scale))
+        .1
+}
+
 /// Final features to be included in the Stan model.
 #[derive(Debug)]
 pub(super) struct Features {
@@ -196,6 +220,11 @@ pub(super) struct Features {
 
 impl<O> Prophet<O> {
     pub(super) fn preprocess(&mut self, data: TrainingData) -> Result<Preprocessed, Error> {
+        // As in Prophet, the history's dates are all those given, once each,
+        // including those without a value.
+        let mut history_dates = data.ds.clone();
+        history_dates.sort_unstable();
+        history_dates.dedup();
         let data = data.filter_nans();
         let n = data.ds.len();
         if n != data.y.len() {
@@ -209,9 +238,6 @@ impl<O> Prophet<O> {
         if n < 2 {
             return Err(Error::NotEnoughData);
         }
-
-        let mut history_dates = data.ds.clone();
-        history_dates.sort_unstable();
 
         let (history, scales) = self.setup_dataframe(data, None)?;
         self.scales = Some(scales);
@@ -284,8 +310,8 @@ impl<O> Prophet<O> {
             mut y,
             mut seasonality_conditions,
             mut x,
-            floor,
-            cap,
+            mut floor,
+            mut cap,
         }: TrainingData,
         scales: Option<Scales>,
     ) -> Result<(ProcessedData, Scales), Error> {
@@ -322,6 +348,9 @@ impl<O> Prophet<O> {
         }
         for regressor in x.values_mut() {
             *regressor = sort_indices.iter().map(|i| regressor[*i]).collect();
+        }
+        for column in [&mut floor, &mut cap].into_iter().flatten() {
+            *column = sort_indices.iter().map(|i| column[*i]).collect();
         }
 
         let scales = scales
@@ -442,24 +471,28 @@ impl<O> Prophet<O> {
             let col = regressors
                 .get(name)
                 .ok_or(Error::MissingRegressor(name.clone()))?;
-            // If there are 2 or fewer unique values, don't standardize.
+            // As in Prophet, don't standardize with fewer than 2 unique
+            // values, nor by default a binary regressor.
             let mut vals = col.to_vec();
             vals.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             vals.dedup();
+            let standardize = vals.len() >= 2
+                && match regressor.standardize {
+                    Standardize::Auto => !(vals.len() == 2 && vals[0] == 0.0 && vals[1] == 1.0),
+                    Standardize::Yes => true,
+                    Standardize::No => false,
+                };
             let mut regressor_scale = RegressorScale::default();
-            if vals.len() >= 2 {
-                if regressor.standardize == Standardize::Auto {
-                    regressor_scale.standardize =
-                        !(vals.len() == 2 && vals[0] == 0.0 && vals[1] == 1.0);
-                }
-                if regressor_scale.standardize {
-                    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-                    let variance =
-                        vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / vals.len() as f64;
-                    let std = variance.sqrt();
-                    regressor_scale.mu = mean;
-                    regressor_scale.std = std;
-                }
+            if standardize {
+                // Over all the values, with pandas' sample standard deviation.
+                let n = col.len() as f64;
+                let mean = col.iter().sum::<f64>() / n;
+                let variance = col.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+                regressor_scale = RegressorScale {
+                    standardize,
+                    mu: mean,
+                    std: variance.sqrt(),
+                };
             }
             scales.regressors.insert(name.clone(), regressor_scale);
         }
@@ -471,12 +504,14 @@ impl<O> Prophet<O> {
         name: &str,
         opt: SeasonalityOption,
         auto_disable: bool,
-        default_order: NonZeroU32,
+        default_order: u32,
     ) -> Option<NonZeroU32> {
         match opt {
             SeasonalityOption::Auto if self.seasonalities.contains_key(name) => None,
             SeasonalityOption::Auto if auto_disable => None,
-            SeasonalityOption::Auto | SeasonalityOption::Manual(true) => Some(default_order),
+            SeasonalityOption::Auto | SeasonalityOption::Manual(true) => {
+                NonZeroU32::new(default_order)
+            }
             SeasonalityOption::Manual(false) => None,
             SeasonalityOption::Fourier(order) => Some(order),
         }
@@ -484,7 +519,8 @@ impl<O> Prophet<O> {
 
     /// Setup seasonalities that were configured to be automatically determined.
     ///
-    /// Turns on yearly seasonality if there is >=2 years of history.
+    /// Turns on yearly seasonality if there is >=2 years of history, with an
+    /// order no higher than the spacing between dates can identify.
     /// Turns on weekly seasonality if there is >=2 weeks of history, and the
     /// spacing between dates in the history is <7 days.
     /// Turns on daily seasonality if there is >=2 days of history, and the
@@ -508,11 +544,15 @@ impl<O> Prophet<O> {
             .ok_or(Error::NotEnoughData)?;
         let range = (last_date - first_date) as f64;
         let yearly_disable = range < 2.0 * ONE_YEAR_IN_SECONDS;
+        // As in Prophet 1.6, harmonics above the Nyquist limit of the spacing,
+        // period / (2 * min_diff), alias onto lower ones, so the default order
+        // stops there. An order given explicitly is left alone.
+        let nyquist = 365.25 / (2.0 * min_diff as f64 / ONE_DAY_IN_SECONDS);
         if let Some(fourier_order) = self.handle_seasonality_opt(
             "yearly",
             self.opts.yearly_seasonality,
             yearly_disable,
-            NonZeroU32::new(10).unwrap(),
+            (nyquist as u32).min(10),
         ) {
             self.add_seasonality(
                 "yearly".to_string(),
@@ -522,12 +562,9 @@ impl<O> Prophet<O> {
 
         let weekly_disable =
             range < 2.0 * ONE_WEEK_IN_SECONDS || min_diff as f64 >= ONE_WEEK_IN_SECONDS;
-        if let Some(fourier_order) = self.handle_seasonality_opt(
-            "weekly",
-            self.opts.weekly_seasonality,
-            weekly_disable,
-            3.try_into().unwrap(),
-        ) {
+        if let Some(fourier_order) =
+            self.handle_seasonality_opt("weekly", self.opts.weekly_seasonality, weekly_disable, 3)
+        {
             self.add_seasonality(
                 "weekly".to_string(),
                 Seasonality::new(7.0.try_into().unwrap(), fourier_order),
@@ -536,12 +573,9 @@ impl<O> Prophet<O> {
 
         let daily_disable =
             range < 2.0 * ONE_DAY_IN_SECONDS || min_diff as f64 >= ONE_DAY_IN_SECONDS;
-        if let Some(fourier_order) = self.handle_seasonality_opt(
-            "daily",
-            self.opts.daily_seasonality,
-            daily_disable,
-            4.try_into().unwrap(),
-        ) {
+        if let Some(fourier_order) =
+            self.handle_seasonality_opt("daily", self.opts.daily_seasonality, daily_disable, 4)
+        {
             self.add_seasonality(
                 "daily".to_string(),
                 Seasonality::new(1.0.try_into().unwrap(), fourier_order),
@@ -643,6 +677,10 @@ impl<O> Prophet<O> {
     }
 
     /// Construct a frame of features representing holidays.
+    ///
+    /// Like Prophet, each holiday has a feature for each day of its
+    /// occurrences' windows, which is 1.0 on that day and 0.0 elsewhere, and
+    /// a holiday with no occurrences has one feature that is always 0.0.
     fn make_holiday_features(
         &self,
         ds: &[TimestampSeconds],
@@ -652,45 +690,36 @@ impl<O> Prophet<O> {
         modes: &mut Modes,
     ) -> HashSet<String> {
         let mut holiday_names = HashSet::with_capacity(holidays.len());
-        // Sorted, so the columns come out in the same order whatever the
-        // map's hasher; fitted coefficients are matched to columns by position.
-        for (name, holiday) in holidays.into_iter().sorted_by(|a, b| a.0.cmp(&b.0)) {
-            // Keep track of holiday columns here.
-            // For each day surrounding the holiday (decided by the lower and upper windows),
-            // plus the holiday itself, we want to create a new feature which is 0.0 for all
-            // days except that day, and 1.0 for that day.
-            let mut this_holiday_features: HashMap<FeatureName, Vec<f64>> = HashMap::new();
-
-            for occurrence in holiday.occurrences {
-                let col_name = FeatureName::Holiday { name: name.clone() };
-
-                let col = this_holiday_features
-                    .entry(col_name.clone())
-                    .or_insert_with(|| vec![0.0; ds.len()]);
-
-                // Get the indices of the ds column that are 'on holiday'.
-                // Set the value of the holiday column to 1.0 for those dates.
-                for loc in ds.iter().positions(|&x| occurrence.contains(x)) {
-                    col[loc] = 1.0;
+        // Keyed by Prophet's column name, so the columns come out in Prophet's
+        // order whatever the map's hasher; fitted coefficients are matched to
+        // columns by position.
+        let mut columns = BTreeMap::new();
+        for (name, holiday) in holidays {
+            let prior_scale = holiday
+                .prior_scale
+                .unwrap_or(self.opts.holidays_prior_scale);
+            if holiday.occurrences.is_empty() {
+                holiday_column(&mut columns, &name, 0, ds.len(), prior_scale);
+            }
+            for occurrence in &holiday.occurrences {
+                for offset in occurrence.offsets() {
+                    let col = holiday_column(&mut columns, &name, offset, ds.len(), prior_scale);
+                    for loc in ds.iter().positions(|&x| occurrence.contains(x, offset)) {
+                        col[loc] = 1.0;
+                    }
                 }
             }
-            // Add the holiday column to the features frame, and add a corresponding
-            // prior scale.
-            for (col_name, col) in this_holiday_features.drain() {
-                features.push(col_name, col);
-                prior_scales.push(
-                    holiday
-                        .prior_scale
-                        .unwrap_or(self.opts.holidays_prior_scale),
-                );
-            }
-            holiday_names.insert(name.clone());
             modes.insert(
                 self.opts
                     .holidays_mode
                     .unwrap_or(self.opts.seasonality_mode),
                 ComponentName::Holiday(name.clone()),
             );
+            holiday_names.insert(name);
+        }
+        for (feature, col, prior_scale) in columns.into_values() {
+            features.push(feature, col);
+            prior_scales.push(prior_scale);
         }
         holiday_names
     }
@@ -884,24 +913,40 @@ impl<O> Prophet<O> {
             }
             changepoints.clone()
         } else {
-            let changepoint_range = *self.opts.changepoint_range;
-            if changepoint_range > 1.0 {
-                return Err(Error::InvalidChangepointRange(changepoint_range));
-            }
-            let hist_size = (ds.len() as f64 * changepoint_range).floor() as usize;
+            // The history in which to place changepoints: the dates inside
+            // the window, or the first `changepoint_range` of them.
+            let ds = match self.opts.changepoint_window {
+                Some((start, end)) => {
+                    if start >= end {
+                        return Err(Error::InvalidChangepointWindow(start, end));
+                    }
+                    let first = ds.partition_point(|&t| t < start);
+                    let last = ds.partition_point(|&t| t <= end);
+                    if first == last {
+                        return Err(Error::ChangepointWindowOutsideData);
+                    }
+                    &ds[first..last]
+                }
+                None => {
+                    let changepoint_range = *self.opts.changepoint_range;
+                    if changepoint_range > 1.0 {
+                        return Err(Error::InvalidChangepointRange(changepoint_range));
+                    }
+                    &ds[..(ds.len() as f64 * changepoint_range).floor() as usize]
+                }
+            };
+            let hist_size = ds.len();
             let mut n_changepoints = self.opts.n_changepoints as usize;
             if n_changepoints + 1 > hist_size {
                 n_changepoints = hist_size.saturating_sub(1);
             }
             if n_changepoints > 0 {
-                // Place changepoints evenly through the first `changepoint_range` percent of the history.
-                // let step = ((hist_size - 1) as f64 / (n_changepoints + 1) as f64).round();
-                // let cp_indices = (0..(hist_size - 1)).step_by(step as usize);
-                let cp_indices = (0..(n_changepoints + 1)).map(|i| {
-                    let num_steps = n_changepoints as f64; // note: don't add one since we don't include
-                                                           // the last point.
-                    (i as f64 / num_steps * (hist_size - 1) as f64).round() as usize
-                });
+                // Place changepoints evenly through those dates, as Prophet's
+                // `np.linspace(0, hist_size - 1, n_changepoints + 1).round()`
+                // does: the same arithmetic, and halves rounded to even.
+                let step = (hist_size - 1) as f64 / n_changepoints as f64;
+                let cp_indices =
+                    (0..(n_changepoints + 1)).map(|i| (i as f64 * step).round_ties_even() as usize);
                 cp_indices.map(|i| ds[i]).skip(1).collect()
             } else {
                 vec![]
@@ -1084,6 +1129,26 @@ mod test {
         assert_approx_eq!(history.t.iter().copied().nanmin(true), 0.0);
         assert_approx_eq!(history.t.iter().copied().nanmax(true), 1.0);
         assert_approx_eq!(history.y_scaled.iter().copied().nanmax(true), 1.0);
+    }
+
+    /// Rows are sorted by date, with their cap and floor.
+    #[test]
+    fn setup_dataframe_sorts_cap_and_floor() {
+        let opts = ProphetOptions {
+            growth: GrowthType::Logistic,
+            ..ProphetOptions::default()
+        };
+        let prophet = Prophet::new(opts, MockOptimizer::new());
+        let data = TrainingData::new(vec![3, 1, 2], vec![30.0, 10.0, 20.0])
+            .unwrap()
+            .with_floor(vec![3.0, 1.0, 2.0])
+            .unwrap()
+            .with_cap(vec![300.0, 100.0, 200.0])
+            .unwrap();
+        let (history, _) = prophet.setup_dataframe(data, None).unwrap();
+        assert_eq!(history.ds, vec![1, 2, 3]);
+        assert_eq!(history.floor, vec![1.0, 2.0, 3.0]);
+        assert_eq!(history.cap, Some(vec![100.0, 200.0, 300.0]));
     }
 
     #[test]
@@ -1278,7 +1343,7 @@ mod test {
         let utc_idx = features_frame
             .names
             .iter()
-            .position(|x| matches!(x, FeatureName::Holiday { name } if name == "UTC holiday"))
+            .position(|x| matches!(x, FeatureName::Holiday { name, .. } if name == "UTC holiday"))
             .unwrap();
         assert_eq!(
             features_frame.data[utc_idx],
@@ -1293,7 +1358,9 @@ mod test {
         let non_utc_idx = features_frame
             .names
             .iter()
-            .position(|x| matches!(x, FeatureName::Holiday { name } if name == "Non-UTC holiday"))
+            .position(
+                |x| matches!(x, FeatureName::Holiday { name, .. } if name == "Non-UTC holiday"),
+            )
             .unwrap();
         assert_eq!(
             features_frame.data[non_utc_idx],
@@ -1306,6 +1373,65 @@ mod test {
                 &[0.0; 21 + 24],
             ),
         );
+    }
+
+    #[test]
+    fn make_holiday_features_windows() {
+        // Daily data from 2024-01-01 to 2024-01-07.
+        let day = |d| {
+            Utc.with_ymd_and_hms(2024, 1, d, 0, 0, 0)
+                .unwrap()
+                .timestamp()
+        };
+        let ds = (1..=7).map(day).collect_vec();
+        let holidays: HashMap<String, Holiday> = [
+            (
+                "a".to_string(),
+                Holiday::new(vec![
+                    HolidayOccurrence::for_day(day(2)).with_window(1, 1),
+                    HolidayOccurrence::for_day(day(6)),
+                ])
+                .with_prior_scale(5.0.try_into().unwrap()),
+            ),
+            ("empty".to_string(), Holiday::new(vec![])),
+        ]
+        .into();
+        let prophet = Prophet::new(ProphetOptions::default(), MockOptimizer::new());
+        let mut features = FeaturesFrame::new();
+        let mut prior_scales = Vec::new();
+        let names = prophet.make_holiday_features(
+            &ds,
+            holidays,
+            &mut features,
+            &mut prior_scales,
+            &mut Modes::default(),
+        );
+        assert_eq!(names, HashSet::from(["a".to_string(), "empty".to_string()]));
+        // Prophet's order: sorted by `{name}_delim_{+|-}{days}`.
+        let holiday = |name: &str, offset| FeatureName::Holiday {
+            name: name.to_string(),
+            offset,
+        };
+        assert_eq!(
+            features.names,
+            vec![
+                holiday("a", 0),
+                holiday("a", 1),
+                holiday("a", -1),
+                holiday("empty", 0)
+            ]
+        );
+        assert_eq!(
+            features.data,
+            vec![
+                vec![0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![0.0; 7],
+            ]
+        );
+        let scales = prior_scales.iter().map(|x| **x).collect_vec();
+        assert_eq!(scales, vec![5.0, 5.0, 5.0, 10.0]);
     }
 
     #[test]
@@ -1397,6 +1523,7 @@ mod test {
                 },
                 FeatureName::Holiday {
                     name: "bens-bday".to_string(),
+                    offset: 0,
                 },
                 FeatureName::Regressor("binary_feature".to_string()),
                 FeatureName::Regressor("numeric_feature".to_string()),

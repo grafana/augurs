@@ -75,56 +75,39 @@ dist_matrix = dtw.distance_matrix([a, b])
 
 ### Fitting Python Prophet models without Stan
 
-`optimize_prophet` finds the same point estimates as the Stan optimizer used by
-the [`prophet`](https://pypi.org/project/prophet/) package, much faster. It takes
-the same arguments as a Prophet Stan backend's `fit` method, so you can use it
-as one (sampling isn't supported, so `mcmc_samples` must be 0):
+`augurs.ProphetBackend` is a Stan backend for the
+[`prophet`](https://pypi.org/project/prophet/) package that finds the same point
+estimates as its Stan optimizer, much faster, and with `mcmc_samples`, the same
+posterior as its Stan sampler. Assign it to a model before fitting:
 
 ```python
-import numpy as np
 from prophet import Prophet
-from prophet.models import IStanBackend
 
 import augurs as aug
 
-
-class AugursBackend(IStanBackend):
-    @staticmethod
-    def get_type():
-        return "AUGURS"
-
-    def load_model(self):
-        return None
-
-    def fit(self, stan_init, stan_data, **kwargs):
-        # Like Prophet's CmdStanPy backend: Newton for short series, otherwise
-        # L-BFGS, falling back to Newton if L-BFGS fails.
-        kwargs.setdefault("algorithm", "Newton" if stan_data["T"] < 100 else "LBFGS")
-        kwargs.setdefault("iter", 10_000)
-        try:
-            params = aug.optimize_prophet(stan_init, stan_data, **kwargs)
-        except RuntimeError:
-            if not self.newton_fallback or kwargs["algorithm"] == "Newton":
-                raise
-            kwargs["algorithm"] = "Newton"
-            params = aug.optimize_prophet(stan_init, stan_data, **kwargs)
-        return {name: np.reshape(value, (1, -1)) for name, value in params.items()}
-
-    def sampling(self, stan_init, stan_data, samples, **kwargs):
-        raise NotImplementedError("augurs does not support MCMC sampling")
-
-
 m = Prophet()
-m.stan_backend = AugursBackend()
+m.stan_backend = aug.ProphetBackend()
 m.fit(df)
 ```
+
+Or register it and choose it by name:
+
+```python
+aug.register_prophet_backend()
+m = Prophet(stan_backend="AUGURS")
+```
+
+Either way, `prophet.diagnostics.cross_validation` uses it too.
+`aug.optimize_prophet` is the optimizer on its own, taking a Stan backend's
+`stan_init` and `stan_data`.
 
 ### Prophet
 
 `augurs.Prophet` is a Prophet model that needs neither Stan nor the `prophet`
-package. It takes the same options as `prophet.Prophet`, apart from holidays
-(use regressors instead) and MCMC sampling, and fits and predicts from the same
-columns, in a pandas DataFrame or a dict of arrays:
+package. It takes the same options as `prophet.Prophet`, including
+`mcmc_samples`, and fits and predicts from the same columns, in a pandas
+DataFrame or a dict of arrays. Given a DataFrame, it forecasts in one with
+Prophet's columns; given arrays, it returns arrays and never imports pandas:
 
 ```python
 import numpy as np
@@ -137,8 +120,18 @@ df = pd.DataFrame({
     "y": np.sin(np.arange(400) * 2 * np.pi / 7) + np.arange(400) / 100,
 })
 m = aug.Prophet(interval_width=0.9).fit(df)
-future = pd.DataFrame({"ds": pd.date_range("2025-02-04", periods=30, freq="D")})
-forecast = pd.DataFrame(m.predict(future))  # ds, yhat, yhat_lower, yhat_upper, trend, ...
+future = m.make_future_dataframe(periods=30, include_history=False)
+forecast = m.predict(future)  # a DataFrame, as `future` is one: ds, trend, yhat_lower, ...
+
+# Holidays work as in Prophet: a table with optional windows and prior scales,
+# and a country's holidays from the `holidays` package.
+holidays = pd.DataFrame({
+    "holiday": "launch",
+    "ds": pd.to_datetime(["2024-03-01", "2025-03-01"]),
+    "lower_window": -1,
+    "upper_window": 2,
+})
+m = aug.Prophet(holidays=holidays).add_country_holidays("US").fit(df)
 
 # Store a fitted model and load it later. Without its history, the JSON is a
 # few KB whatever the length of the training data.

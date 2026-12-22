@@ -17,4 +17,5 @@ classifiers = [
 features = ["pyo3/extension-module"]
 
 [dependency-groups]
-dev = ["pytest>=8.3.3"]
+# prophet's dependencies need a patched pillow, which needs Python 3.11.
+dev = ["prophet==1.6.0; python_version >= '3.11'", "pytest>=8.3.3"]

@@ -1,8 +1,11 @@
 import abc
-from typing import Any, Literal, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Sequence, overload
 
 import numpy as np
 import numpy.typing as npt
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 class TrendModel(abc.ABC):
     def fit(self, y: npt.NDArray[np.float64]) -> None:
@@ -95,13 +98,80 @@ def optimize_prophet(
     and `sigma_obs` as floats, and `delta`, `beta` and `trend` as arrays.
     """
 
+class ProphetBackend:
+    """
+    A Stan backend for the `prophet` package that fits models with augurs'
+    native optimizer instead of Stan.
+
+    Assign it to a model before fitting (`m.stan_backend = ProphetBackend()`).
+    It fits like Prophet's CmdStanPy backend: Newton for fewer than 100
+    points, otherwise L-BFGS, with `iter=10000`, falling back to Newton if
+    L-BFGS fails and `newton_fallback` is set. With `mcmc_samples`, it
+    samples with augurs' port of Stan's No-U-Turn sampler. Creating one
+    calls `register_prophet_backend`.
+    """
+
+    newton_fallback: bool
+    stan_fit: None
+
+    def __init__(self, newton_fallback: bool = True) -> None: ...
+    @staticmethod
+    def get_type() -> str:
+        """The name the `prophet` package knows this backend by: `"AUGURS"`."""
+
+    def load_model(self) -> None: ...
+    def set_options(self, **options: Any) -> None:
+        """Set `newton_fallback`. Raises `ValueError` for any other option."""
+
+    def cleanup(self) -> None: ...
+    def fit(
+        self, stan_init: Mapping[str, Any], stan_data: Mapping[str, Any], **kwargs: Any
+    ) -> dict[str, npt.NDArray[np.float64]]:
+        """
+        Fit the model's parameters. Takes the keyword arguments of
+        `optimize_prophet`, plus `init` (custom initial values, used where
+        they're valid) and `inits` (initial values used as given), and ignores
+        CmdStanPy's options that don't change the estimate, such as `seed`. Returns
+        `k`, `m`, `sigma_obs`, `delta`, `beta` and `trend` as arrays with one row.
+        """
+
+    def sampling(
+        self,
+        stan_init: Mapping[str, Any],
+        stan_data: Mapping[str, Any],
+        samples: int,
+        **kwargs: Any,
+    ) -> dict[str, npt.NDArray[np.float64]]:
+        """
+        Sample the model's parameters with MCMC, like the CmdStanPy backend: 4
+        chains of `samples // 2` warmup and `samples // 2` sampling
+        iterations, all starting from `stan_init`. Takes CmdStanPy's
+        `chains`, `iter_warmup`, `seed`, `adapt_delta`, `max_treedepth`,
+        `inits` and `init`, ignores its options that only affect how it runs,
+        such as `show_progress`, and raises `TypeError` for others, such as
+        `thin`. Returns `k`, `m` and `sigma_obs` with a value per draw, and
+        `delta` and `beta` with a row per draw. Logs a warning on the
+        `augurs` logger if draws diverged or hit the maximum tree depth.
+        """
+
+def register_prophet_backend() -> None:
+    """
+    Let the `prophet` package find `ProphetBackend` by its name, `"AUGURS"`.
+
+    Afterwards `Prophet(stan_backend="AUGURS")` works, and so do
+    `cross_validation` and regressor models, which recreate the model by
+    backend name. Raises `ImportError` if `prophet` isn't installed.
+    """
+
 class Prophet:
     """
     A Prophet forecasting model, fitted with augurs' native optimizer instead of Stan.
 
-    Takes the keyword arguments of `prophet.Prophet`, apart from `holidays`,
-    `mcmc_samples` and `stan_backend`. An argument left out or `None` takes
-    Prophet's default.
+    Takes the keyword arguments of `prophet.Prophet`, apart from
+    `stan_backend`. An argument left out or `None` takes
+    Prophet's default. `holidays` is a table like Prophet's: `holiday` and
+    `ds` columns, and optionally `lower_window` and `upper_window` (both or
+    neither) and `prior_scale`.
 
     `fit` and `predict` take a table of columns, such as a pandas DataFrame or
     a dict of arrays: `ds` holds the timestamps, as `datetime64` values without
@@ -116,17 +186,19 @@ class Prophet:
         growth: Literal["linear", "logistic", "flat"] | None = None,
         changepoints: npt.ArrayLike | None = None,
         n_changepoints: int | None = None,
-        changepoint_range: float | None = None,
+        changepoint_range: float | tuple[Any, Any] | None = None,
         yearly_seasonality: Literal["auto"] | bool | int | None = None,
         weekly_seasonality: Literal["auto"] | bool | int | None = None,
         daily_seasonality: Literal["auto"] | bool | int | None = None,
         seasonality_mode: Literal["additive", "multiplicative"] | None = None,
         seasonality_prior_scale: float | None = None,
+        holidays: Mapping[str, npt.ArrayLike] | None = None,
         holidays_prior_scale: float | None = None,
         changepoint_prior_scale: float | None = None,
         holidays_mode: Literal["additive", "multiplicative"] | None = None,
         interval_width: float | None = None,
         uncertainty_samples: int | None = None,
+        mcmc_samples: int | None = None,
         scaling: Literal["absmax", "minmax"] | None = None,
     ) -> None: ...
     def add_seasonality(
@@ -144,24 +216,44 @@ class Prophet:
         boolean column is true.
         """
 
+    def add_country_holidays(self, country_name: str) -> Prophet:
+        """
+        Add the holidays of a country, such as `'US'`, from the `holidays`
+        package, which must be installed. Like Prophet, the model uses the
+        country's holidays in the years of the data it fits or predicts.
+        Raises `RuntimeError` once the model has been fitted.
+        """
+
+    @property
+    def country_holidays(self) -> str | None:
+        """The country given to `add_country_holidays`, if any."""
+
     def add_regressor(
         self,
         name: str,
         prior_scale: float | None = None,
         standardize: Literal["auto"] | bool | None = None,
         mode: Literal["additive", "multiplicative"] | None = None,
+        regressor_predictor: bool | dict[str, Any] | None = None,
     ) -> Prophet:
         """
         Add an extra regressor, whose values the training and prediction data
         must have in a column of the same name.
+
+        With `regressor_predictor`, `True` or a dict of `Prophet` options, as
+        in Prophet 1.6, the regressor is forecast by its own model, fitted
+        with this one. Prediction data can then leave its column out: after
+        the history its values are the forecast's, replacing any given, and
+        the forecast's uncertainty widens the intervals; before, they are
+        the training data's.
         """
 
     def fit(
         self,
-        df: Mapping[str, npt.ArrayLike],
+        df: pd.DataFrame | Mapping[str, npt.ArrayLike],
         *,
-        algorithm: str = "LBFGS",
-        iter: int = 2000,
+        algorithm: Literal["LBFGS", "Newton", "BFGS"] | None = None,
+        iter: int = 10_000,
         init_alpha: float = 0.001,
         tol_obj: float = 1e-12,
         tol_rel_obj: float = 1e4,
@@ -170,21 +262,78 @@ class Prophet:
         tol_param: float = 1e-8,
         history_size: int = 5,
         jacobian: bool = False,
+        chains: int = 4,
+        iter_warmup: int | None = None,
+        seed: int | None = None,
+        adapt_delta: float = 0.8,
+        max_treedepth: int = 10,
     ) -> Prophet:
         """
-        Fit the model to historical data, with the optimizer options of
-        `optimize_prophet`. Raises `RuntimeError` if the optimization fails.
+        Fit the model to historical data.
+
+        Without `mcmc_samples`, this optimizes, with the optimizer options of
+        `optimize_prophet` but the defaults of Prophet's CmdStanPy backend:
+        Newton for fewer than 100 points and otherwise L-BFGS, `iter=10000`,
+        and Newton again, with a warning, if L-BFGS fails. With
+        `mcmc_samples`, as in Prophet, it samples
+        with MCMC instead: `chains` chains, each of `iter_warmup` (by default
+        `mcmc_samples // 2`) warmup iterations and `mcmc_samples // 2` draws.
+        `seed` makes the draws reproducible, and raising `adapt_delta` or
+        `max_treedepth` can help if the `augurs` logger warns of divergences
+        or of draws that hit the maximum tree depth.
+
+        Raises `RuntimeError` if the optimization or sampling fails.
         """
 
+    @overload
+    def predict(self, df: pd.DataFrame) -> pd.DataFrame: ...
+    @overload
+    def predict(self, df: Mapping[str, npt.ArrayLike]) -> dict[str, npt.NDArray[Any]]: ...
+    @overload
+    def predict(self, df: None = None) -> dict[str, npt.NDArray[Any]] | pd.DataFrame: ...
     def predict(
-        self, df: Mapping[str, npt.ArrayLike] | None = None
-    ) -> dict[str, npt.NDArray[Any]]:
+        self, df: pd.DataFrame | Mapping[str, npt.ArrayLike] | None = None
+    ) -> dict[str, npt.NDArray[Any]] | pd.DataFrame:
         """
         Predict for the dates in `df`, or the training data if it's left out.
 
-        Returns numpy arrays: `ds` as `datetime64[s]`, `yhat` and `trend`, and
-        `yhat_lower`, `yhat_upper`, `trend_lower` and `trend_upper` unless
-        `uncertainty_samples` is 0.
+        Returns Prophet's forecast columns, in its order: `ds` as
+        `datetime64[s]`; `yhat` and `trend`; `cap` and `floor` if given; and
+        `additive_terms`, `multiplicative_terms`, each seasonality, holiday
+        and regressor, `holidays` for all the holidays, and
+        `extra_regressors_additive` and `extra_regressors_multiplicative` for
+        the regressors of each mode. Unless `uncertainty_samples` is 0, each
+        has `_lower` and `_upper` bounds.
+
+        The forecast is a pandas DataFrame, like Prophet's, if `df` is one,
+        or if `df` is left out and `fit` was given one. Otherwise it is a dict
+        of numpy arrays, so augurs never needs pandas itself.
+        """
+
+    @property
+    def history_dates(self) -> pd.Series | npt.NDArray[np.datetime64] | None:
+        """
+        The dates of the training data, sorted and each once, including those
+        without a value, as in Prophet: a pandas Series named `ds` if `fit`
+        was given a DataFrame, and otherwise a `datetime64[s]` array. `None`
+        if the model hasn't been fitted, or was loaded without its history.
+        """
+
+    def make_future_dataframe(
+        self, periods: int, freq: str | None = "D", include_history: bool = True
+    ) -> pd.DataFrame | dict[str, npt.NDArray[np.datetime64]]:
+        """
+        Make a table of the dates to forecast, as Prophet does: `periods`
+        dates after the last training date, `freq` apart, after the training
+        dates if `include_history`.
+
+        `freq` is a pandas frequency, or `None` to infer it from the training
+        dates. Without pandas, only fixed frequencies, such as `"D"`, `"h"` or
+        `"15min"`, work. Returns a DataFrame with a `ds` column if `fit` was
+        given a DataFrame, and otherwise a dict with a `ds` array.
+
+        Raises `RuntimeError` if the model hasn't been fitted, or was loaded
+        without its history.
         """
 
     def to_json(self, include_history: bool = True) -> str:

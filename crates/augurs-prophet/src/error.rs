@@ -76,6 +76,12 @@ pub enum Error {
     /// It is the proportion of the history in which changepoints are placed.
     #[error("Invalid changepoint range: {0}; must be greater than 0.0 and at most 1.0")]
     InvalidChangepointRange(f64),
+    /// The changepoint window's start was not before its end.
+    #[error("Changepoint window start ({0}) must be before its end ({1})")]
+    InvalidChangepointWindow(TimestampSeconds, TimestampSeconds),
+    /// No training data fell inside the changepoint window.
+    #[error("Changepoint window must overlap the training data")]
+    ChangepointWindowOutsideData,
     /// The Prophet model has not yet been fit.
     ///
     /// Fit the model first using [`Prophet::fit`](crate::Prophet::fit).
@@ -88,6 +94,12 @@ pub enum Error {
     /// dates to predict on instead.
     #[error("Model has no training history; pass the data to predict on")]
     MissingHistory,
+    /// The model was saved by augurs 0.11.1 with holidays, whose features
+    /// now come in another order, so it can't predict.
+    ///
+    /// Fit the model again.
+    #[error("Model was saved by augurs 0.11.1 with holidays, whose features now come in another order; fit it again")]
+    OutdatedHolidays,
     /// It was not possible to infer the frequency of the dates.
     ///
     /// This can happen if the dates are not evenly spaced, and
