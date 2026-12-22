@@ -1325,7 +1325,16 @@ mod test_fit {
             ..Default::default()
         };
         mcmc.fit_mcmc(train.clone(), sample_opts).unwrap();
-        assert_eq!(mcmc.samples.as_ref().unwrap().len(), 400);
+        let samples = mcmc.samples.as_ref().unwrap();
+        assert_eq!(samples.len(), 400);
+        // The yearly seasonality and the trend's offset are strongly
+        // correlated in this series. Without whitening, about half of these
+        // draws hit the maximum tree depth; with it, none do.
+        assert!(
+            samples.max_treedepth_hits < 20,
+            "{} draws hit the maximum tree depth",
+            samples.max_treedepth_hits
+        );
 
         let data = PredictionData::new(train.ds.iter().chain(&test.ds).copied().collect());
         let expected = map.predict(data.clone()).unwrap();

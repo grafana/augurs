@@ -112,6 +112,17 @@ impl Optimizer for NativeOptimizer {
     /// As in Stan, `sigma_obs` is sampled on the log scale with the
     /// Jacobian adjustment. Chains run in parallel threads, except on
     /// WebAssembly where they run one after another.
+    ///
+    /// Unlike Stan, with a linear or flat trend and only additive features
+    /// the sampler runs in coordinates whitened by the curvature of the log
+    /// density at its mode, which is found first with L-BFGS. The trend and
+    /// low-order seasonality terms are often strongly correlated, which
+    /// Stan's diagonal metric can't adapt to: most transitions then hit the
+    /// maximum tree depth, and the chains explore the posterior slowly.
+    /// Whitening removes the correlations, so sampling takes a fraction of
+    /// the gradient evaluations and the draws are much less correlated. The
+    /// posterior is the same, but the draws for a given seed differ from
+    /// Stan's.
     fn sample(
         &self,
         init: &InitialParams,
@@ -142,17 +153,33 @@ impl Optimizer for NativeOptimizer {
         // different seeds don't share chains.
         let mut seeds = StdRng::seed_from_u64(opts.seed.unwrap_or_else(rand::random));
         let seeds = (0..chains).map(|_| seeds.next_u64()).collect::<Vec<_>>();
+        let whitening = Whitening::new(&model, &x0);
+        let start = whitening
+            .as_ref()
+            .map_or_else(|| x0.clone(), |w| w.phi(&x0));
         let chains = run_chains(chains, |chain| {
             let mut model = model.clone();
             let rng = StdRng::seed_from_u64(seeds[chain as usize]);
+            let mut theta = vec![0.0; x0.len()];
+            let potential = |x: &[f64], g: &mut [f64]| match &whitening {
+                Some(w) => {
+                    w.theta(x, &mut theta);
+                    let f = model.eval(&theta, g)?;
+                    w.gradient(g);
+                    Some(f)
+                }
+                None => model.eval(x, g),
+            };
             // `Error` isn't `Send`, so errors cross the thread boundary as strings.
-            nuts::sample(
-                move |x: &[f64], g: &mut [f64]| model.eval(x, g),
-                rng,
-                &x0,
-                &settings,
-            )
-            .map_err(|e| e.to_string())
+            let mut chain =
+                nuts::sample(potential, rng, &start, &settings).map_err(|e| e.to_string())?;
+            if let Some(w) = &whitening {
+                for draw in chain.draws.chunks_exact_mut(x0.len()) {
+                    theta.copy_from_slice(draw);
+                    w.theta(&theta, draw);
+                }
+            }
+            Ok(chain)
         })
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
@@ -161,6 +188,7 @@ impl Optimizer for NativeOptimizer {
         for (i, c) in chains.iter().enumerate() {
             tracing::debug!(
                 chain = i,
+                whitened = whitening.is_some(),
                 stepsize = c.stepsize,
                 n_leapfrog = c.n_leapfrog,
                 "finished sampling"
@@ -224,6 +252,102 @@ fn initial_point(init: &InitialParams, inputs: &Inputs<'_>) -> Result<Vec<f64>, 
     x0.extend_from_slice(&init.beta);
     x0.push(f64::from(init.sigma_obs).ln());
     Ok(x0)
+}
+
+/// An affine change of variables for sampling, `theta = center + L^-T phi`,
+/// where `L L'` is the Hessian of the negative log density at its mode,
+/// `center`.
+///
+/// With a linear or flat trend and only additive features, the log density
+/// is Gaussian in every parameter apart from the changepoints (whose Laplace
+/// priors have a kink at zero) and `sigma_obs`. Its parameters are strongly
+/// correlated, though: over a year or two of data, low-order seasonality terms
+/// trade off against the trend's offset and slope, with only their wide priors
+/// to hold them. Stan's diagonal metric can't follow such a ridge, so most
+/// transitions hit the maximum tree depth and the chains barely move along it.
+/// In `phi` the posterior is close to a standard normal, so the sampler isn't
+/// slowed by the correlations, and the draws are mapped back to `theta`.
+///
+/// This changes how the posterior is explored, not the posterior. It isn't
+/// used for logistic trends or multiplicative features, where the curvature at
+/// the mode doesn't describe the posterior's shape well.
+#[derive(Debug, Clone)]
+struct Whitening {
+    center: Vec<f64>,
+    /// `L`, lower triangular, row-major.
+    l: Vec<f64>,
+}
+
+impl Whitening {
+    /// The whitening for `model`, the density to sample, if its likelihood is
+    /// projected. Returns `None` if finding the mode or factoring the Hessian
+    /// fails, so the sampler runs in the original parameters instead.
+    fn new(model: &Model<'_>, x0: &[f64]) -> Option<Self> {
+        let Likelihood::Projected(projected) = &model.likelihood else {
+            return None;
+        };
+        let mut m = model.clone();
+        let center = minimize(
+            &mut |x: &[f64], g: &mut [f64]| m.eval(x, g),
+            x0.to_vec(),
+            &Settings::new(&Default::default()),
+        )
+        .inspect_err(|e| {
+            tracing::warn!("sampling without whitening, which may mix slowly: no mode found: {e}")
+        })
+        .ok()?;
+        let n = center.len();
+        let hessian = projected.hessian(&model.inputs, &center);
+        let Some(cholesky) =
+            nalgebra::Cholesky::new(nalgebra::DMatrix::from_row_slice(n, n, &hessian))
+        else {
+            tracing::warn!(
+                "sampling without whitening, which may mix slowly: \
+                 the Hessian at the mode isn't positive definite"
+            );
+            return None;
+        };
+        let l = cholesky.l();
+        tracing::debug!("sampling in coordinates whitened by the Hessian at the mode");
+        Some(Self {
+            center,
+            l: (0..n * n).map(|i| l[(i / n, i % n)]).collect(),
+        })
+    }
+
+    /// `phi` for `theta`: `L' (theta - center)`.
+    fn phi(&self, theta: &[f64]) -> Vec<f64> {
+        let n = self.center.len();
+        (0..n)
+            .map(|i| {
+                (i..n)
+                    .map(|j| self.l[j * n + i] * (theta[j] - self.center[j]))
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// Write `theta` for `phi`, solving `L' (theta - center) = phi`.
+    fn theta(&self, phi: &[f64], theta: &mut [f64]) {
+        let n = self.center.len();
+        for i in (0..n).rev() {
+            let sum: f64 = (i + 1..n).map(|j| self.l[j * n + i] * theta[j]).sum();
+            theta[i] = (phi[i] - sum) / self.l[i * n + i];
+        }
+        for (t, c) in theta.iter_mut().zip(&self.center) {
+            *t += c;
+        }
+    }
+
+    /// Turn a gradient with respect to `theta` into one with respect to
+    /// `phi`, `L^-1 grad`, in place.
+    fn gradient(&self, grad: &mut [f64]) {
+        let n = self.center.len();
+        for i in 0..n {
+            let sum: f64 = (0..i).map(|j| self.l[i * n + j] * grad[j]).sum();
+            grad[i] = (grad[i] - sum) / self.l[i * n + i];
+        }
+    }
 }
 
 /// Run `run` for each chain, in parallel where there are threads: like
@@ -594,6 +718,54 @@ impl Likelihood {
 }
 
 impl Projected {
+    /// The Hessian of the negative log density at `x`, row-major, apart
+    /// from the changepoints' Laplace priors, whose curvature is zero except
+    /// at their kink. Each changepoint gets the precision of its prior
+    /// instead, `1 / (2 tau^2)`, so that changepoints the data says little
+    /// about keep the scale of their prior.
+    fn hessian(&self, inputs: &Inputs<'_>, x: &[f64]) -> Vec<f64> {
+        let p = inputs.n_theta();
+        let n = p + 1;
+        let sigma2 = (2.0 * x[p]).exp();
+        let theta = &x[..p];
+        let mut h = vec![0.0; n * n];
+        // R'R / sigma^2, and the residuals `z - R theta`.
+        let mut rss = self.c0;
+        let mut rt_resid = vec![0.0; p];
+        for i in 0..self.rows {
+            let row = &self.r[i * p..(i + 1) * p];
+            for a in i..p {
+                for b in i..p {
+                    h[a * n + b] += row[a] * row[b] / sigma2;
+                }
+            }
+            let resid = self.z[i] - dot_lanes(&row[i..], &theta[i..]);
+            rss += resid * resid;
+            axpy(resid, &row[i..], &mut rt_resid[i..]);
+        }
+        // The priors: normal(0, 5) on k and m, normal(0, sigmas) on beta,
+        // normal(0, 0.5) on sigma_obs, and the changepoints' stand-in.
+        h[K * n + K] += 1.0 / 25.0;
+        h[M * n + M] += 1.0 / 25.0;
+        for j in 0..inputs.n_changepoints {
+            let d = DELTA + j;
+            h[d * n + d] += 0.5 * inputs.inv_tau * inputs.inv_tau;
+        }
+        for (j, prec) in inputs.beta_precision.iter().enumerate() {
+            let b = DELTA + inputs.n_changepoints + j;
+            h[b * n + b] += prec;
+        }
+        // log(sigma_obs): d/dlog_sigma of -R'(z - R theta) / sigma^2, and
+        // the second derivative of n log_sigma + rss / (2 sigma^2) + 2 sigma^2.
+        for a in 0..p {
+            let v = 2.0 * rt_resid[a] / sigma2;
+            h[a * n + p] = v;
+            h[p * n + a] = v;
+        }
+        h[p * n + p] = 2.0 * rss / sigma2 + 8.0 * sigma2;
+        h
+    }
+
     /// The residual sum of squares at `theta`, adding
     /// d(rss / (2 sigma^2))/d(theta) to `grad`.
     fn rss(&mut self, theta: &[f64], sigma2: f64, grad: &mut [f64]) -> f64 {
@@ -1341,6 +1513,7 @@ where
 mod test {
     use super::*;
     use crate::positive_float::PositiveFloat;
+    use augurs_testing::assert_all_close;
 
     /// Deterministic pseudo-random numbers in `[-1, 1)`.
     fn noise(n: usize, seed: u64) -> Vec<f64> {
@@ -1437,6 +1610,77 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hessian_matches_finite_differences() {
+        for trend in [TrendIndicator::Linear, TrendIndicator::Flat] {
+            let data = data(trend, false);
+            let mut model = Model::new(&data, true).unwrap();
+            let Likelihood::Projected(projected) = &model.likelihood else {
+                panic!("{trend:?} should be projected");
+            };
+            let hessian = projected.hessian(&model.inputs, &X);
+            let n = X.len();
+            let (mut lo, mut hi) = (vec![0.0; n], vec![0.0; n]);
+            for j in 0..n {
+                let h = 1e-6;
+                let (mut x_lo, mut x_hi) = (X.to_vec(), X.to_vec());
+                x_lo[j] -= h;
+                x_hi[j] += h;
+                model.eval(&x_lo, &mut lo).unwrap();
+                model.eval(&x_hi, &mut hi).unwrap();
+                for i in 0..n {
+                    let mut fd = (hi[i] - lo[i]) / (2.0 * h);
+                    // The changepoints' prior precision stands in for the
+                    // Laplace prior's curvature, which is zero away from 0.
+                    if i == j && (DELTA..DELTA + 3).contains(&i) {
+                        fd += 0.5 / (0.05 * 0.05);
+                    }
+                    let actual = hessian[i * n + j];
+                    assert!(
+                        (fd - actual).abs() <= 1e-4 * fd.abs().max(1.0),
+                        "{trend:?}, ({i}, {j}): analytic {actual} vs numeric {fd}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whitened_gradient_matches_finite_differences() {
+        let linear = data(TrendIndicator::Linear, false);
+        let mut model = Model::new(&linear, true).unwrap();
+        let whitening = Whitening::new(&model, &X).unwrap();
+        let mut theta = vec![0.0; X.len()];
+        let mut potential = |phi: &[f64], g: &mut [f64]| {
+            whitening.theta(phi, &mut theta);
+            let f = model.eval(&theta, g).unwrap();
+            whitening.gradient(g);
+            f
+        };
+        let phi = whitening.phi(&X);
+        let mut back = vec![0.0; X.len()];
+        whitening.theta(&phi, &mut back);
+        assert_all_close(&back, &X);
+        let mut grad = vec![0.0; X.len()];
+        potential(&phi, &mut grad);
+        let mut scratch = vec![0.0; X.len()];
+        for i in 0..X.len() {
+            let h = 1e-6;
+            let (mut lo, mut hi) = (phi.clone(), phi.clone());
+            lo[i] -= h;
+            hi[i] += h;
+            let fd = (potential(&hi, &mut scratch) - potential(&lo, &mut scratch)) / (2.0 * h);
+            assert!(
+                (fd - grad[i]).abs() <= 1e-5 * fd.abs().max(1.0),
+                "param {i}: analytic {} vs numeric {fd}",
+                grad[i],
+            );
+        }
+        // Only projected likelihoods are whitened.
+        let logistic = data(TrendIndicator::Logistic, false);
+        assert!(Whitening::new(&Model::new(&logistic, true).unwrap(), &X).is_none());
     }
 
     #[test]
