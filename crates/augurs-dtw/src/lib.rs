@@ -36,6 +36,20 @@ pub trait Distance {
     }
 }
 
+/// The smaller of `a` and `b`, or `b` if either is NaN.
+///
+/// `f64::min` has to return the other operand whichever of the two is NaN, which takes
+/// several instructions. This is one instruction on x86-64, and DTW's innermost loop is a
+/// chain of these.
+#[inline]
+fn min(a: f64, b: f64) -> f64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
 /// Euclidean distance, also known as L2 distance.
 ///
 /// This is the default distance function used in DTW.
@@ -236,6 +250,9 @@ impl<T: Distance + Send + Sync> Dtw<T> {
 
     /// Compute the distance between two sequences under Dynamic Time Warping.
     ///
+    /// This is infinite if there's no path between them, because one is empty or
+    /// contains a NaN. In the second case it's capped at `max_distance`, if set.
+    ///
     /// # Example
     /// ```
     /// use augurs_dtw::Dtw;
@@ -264,97 +281,62 @@ impl<T: Distance + Send + Sync> Dtw<T> {
             return f64::INFINITY;
         }
 
-        // Choose the longest sequence as the outer iterator.
-        let (outer_iter, inner_iter) = if s.len() >= t.len() {
-            (s.iter(), t.iter())
-        } else {
-            (t.iter(), s.iter())
-        };
+        // Choose the longest sequence as the outer one.
+        let (outer, inner) = if s.len() >= t.len() { (s, t) } else { (t, s) };
 
         // The algorithm is based on the code from the UCR Suite:
         // https://www.cs.ucr.edu/~eamonn/UCRsuite.html
-        let m = outer_iter.len();
-        let n = inner_iter.len();
-        let max_window = self
-            .window
-            .map_or_else(|| m.max(n), |w| w.max(n.abs_diff(m)));
+        let m = outer.len();
+        let n = inner.len();
+        let max_window = self.window.map_or(m, |w| w.clamp(m - n, m));
         let max_distance_transformed = self.max_distance.map(|d| self.distance_fn.distance(d, 0.0));
-        let max_k = 2 * max_window - 1;
-        let (mut cost, mut prev_cost) = (
-            vec![f64::INFINITY; 2 * max_window + 1],
-            vec![f64::INFINITY; 2 * max_window + 1],
-        );
-        let (mut x, mut y, mut z);
 
-        let mut k = 0;
+        // The rows of the band hold up to `2 * max_window + 1` cells. The extra cell at the
+        // end always stays infinite, so that the last cell of a row can look at the cell
+        // above it like any other, without a special case in the innermost loop.
+        let mut cost = vec![f64::INFINITY; 2 * max_window + 2];
+        let mut prev_cost = cost.clone();
 
-        // `cost_k_minus_1` is the cost of the cell to the left of the current one,
-        // i.e. `cost[k - 1]`. On the first row there is no cell to the left, and
-        // seeding it with 0.0 makes the very first cell evaluate to nothing but its
-        // own distance -- which is exactly the DTW base case `D[0][0] = d(0, 0)`.
-        // Every later row is seeded with infinity instead, at the bottom of the loop.
-        //
-        // Seeding it out here rather than special-casing `i == 0 && j == 0` inside
-        // the loop keeps two loop-invariant branches out of the innermost loop. The
-        // first is that check itself, which is true exactly once in the whole
-        // function yet was evaluated for every cell. The second is the `k == 0`
-        // check it made necessary: `k` only ever increases, so `k == 0` implies
-        // we're on the first inner iteration of a row with `i >= max_window`, and
-        // there `cost_k_minus_1` still holds the infinity seeded below.
-        let mut cost_k_minus_1: f64 = 0.0;
+        // The cost of the cell to the left of the current one. On the first row there is no
+        // such cell, and 0.0 makes the very first cell evaluate to nothing but its own
+        // distance, which is exactly the DTW base case `D[0][0] = d(0, 0)`. Every later row
+        // starts at infinity, as its left neighbour is outside the band.
+        let mut left = 0.0;
+        let mut last = 0;
 
-        for (i, t_i) in outer_iter.copied().enumerate() {
-            k = max_window.saturating_sub(i);
+        for (i, &outer_i) in outer.iter().enumerate() {
+            let k = max_window.saturating_sub(i);
+            let lower = i.saturating_sub(max_window);
+            let upper = usize::min(n - 1, i + max_window);
 
-            let lower_bound = i.saturating_sub(max_window);
-            let upper_bound = usize::min(n - 1, i + max_window);
+            // Slices of the same length, so the innermost loop has no bounds checks.
+            let len = upper - lower + 1;
+            let inner = &inner[lower..][..len];
+            let diagonal = &prev_cost[k..][..len];
+            let above = &prev_cost[k + 1..][..len];
+            let row = &mut cost[k..][..len];
+
             let mut min_cost = f64::INFINITY;
-
-            for (s_j, c) in inner_iter
-                .clone()
-                .skip(lower_bound)
-                .take(upper_bound - lower_bound + 1)
-                .copied()
-                .zip(&mut cost[k..])
-            {
-                // SAFETY: prev_cost has length 2 * max_window + 1,
-                // and k is always in the range 0..=2 * max_window
-                // since we start at k = max_window and increment it
-                // by 1 each iteration, and the inner loop runs
-                // `max_window` times.
-                z = unsafe { *prev_cost.get_unchecked(k) };
-                y = cost_k_minus_1;
-                let min = if k > max_k {
-                    y.min(z)
-                } else {
-                    // SAFETY: prev_cost has length 2 * max_window + 1,
-                    // and k is always in the range 0..=(2 * max_window - 1)
-                    // since we start at k = max_window and bound it using
-                    // `max_k`, which is `2 * max_window - 1`.
-                    x = unsafe { *prev_cost.get_unchecked(k + 1) };
-                    x.min(y.min(z))
-                };
-
-                let dist = self.distance_fn.distance(s_j, t_i);
-                *c = dist + min;
-                min_cost = min_cost.min(*c);
-                k += 1;
-                cost_k_minus_1 = *c;
+            for j in 0..len {
+                // A NaN distance, from a NaN or infinite value, becomes infinite: no path
+                // can go through this cell. That keeps NaNs out of the costs, so that
+                // `min` doesn't need to handle them.
+                let dist = min(self.distance_fn.distance(inner[j], outer_i), f64::INFINITY);
+                left = dist + min(above[j], min(left, diagonal[j]));
+                row[j] = left;
+                min_cost = min(min_cost, left);
             }
 
             if max_distance_transformed.is_some_and(|d| min_cost >= d) {
                 return self.max_distance.unwrap();
             }
-            (prev_cost, cost) = (cost, prev_cost);
-            // Seed the next row: unlike the first row, every later one starts at a
-            // cell whose left neighbour is outside the warping band.
-            cost_k_minus_1 = f64::INFINITY;
+            std::mem::swap(&mut prev_cost, &mut cost);
+            last = k + len - 1;
+            left = f64::INFINITY;
         }
-        k = k.saturating_sub(1);
 
-        // If the final cost exceeds the `max_distance` in the final loop then
-        // we won't catch it. Check here whether it
-        let final_cost = prev_cost[k];
+        // The final cost can exceed `max_distance` without the check above catching it.
+        let final_cost = prev_cost[last];
         self.distance_fn.transform_result(
             max_distance_transformed
                 .map(|d| final_cost.min(d))
@@ -639,15 +621,16 @@ mod test {
     /// Textbook full-matrix DTW, used as an independent oracle for the banded
     /// implementation in [`Dtw::distance`].
     ///
-    /// This is deliberately the naive `O(m * n)` formulation with no windowing,
-    /// no early stopping and no `transform_result` trickery, so that it shares no
-    /// code (and therefore no bugs) with the real implementation.
-    fn reference_euclidean(s: &[f64], t: &[f64]) -> f64 {
+    /// This is deliberately the naive `O(m * n)` formulation with no early stopping
+    /// and no `transform_result` trickery, so that it shares no code (and therefore
+    /// no bugs) with the real implementation. Cells more than `window` away from the
+    /// diagonal are left out.
+    fn reference_euclidean(s: &[f64], t: &[f64], window: usize) -> f64 {
         let (m, n) = (s.len(), t.len());
         let mut dp = vec![vec![f64::INFINITY; n + 1]; m + 1];
         dp[0][0] = 0.0;
         for i in 1..=m {
-            for j in 1..=n {
+            for j in (1..=n).filter(|j| j.abs_diff(i) <= window) {
                 let cost = (s[i - 1] - t[j - 1]).powi(2);
                 dp[i][j] = cost + dp[i - 1][j - 1].min(dp[i - 1][j]).min(dp[i][j - 1]);
             }
@@ -658,7 +641,7 @@ mod test {
     /// Check the banded implementation against a full-matrix reference over a
     /// deterministic spread of series lengths and shapes.
     ///
-    /// Without a window the band covers the whole matrix, so the two must agree.
+    /// The band is as wide as the difference in lengths at least.
     #[test]
     fn matches_reference_implementation() {
         // Simple deterministic LCG: avoids a dev-dependency on `rand` while still
@@ -671,18 +654,43 @@ mod test {
             ((state >> 11) as f64) / ((1u64 << 53) as f64)
         };
 
-        for len_s in 1..12 {
-            for len_t in 1..12 {
+        for len_s in 1..12_usize {
+            for len_t in 1..12_usize {
                 let s: Vec<f64> = (0..len_s).map(|_| next() * 20.0 - 10.0).collect();
                 let t: Vec<f64> = (0..len_t).map(|_| next() * 20.0 - 10.0).collect();
-                let expected = reference_euclidean(&s, &t);
-                let actual = Dtw::euclidean().distance(&s, &t);
-                assert!(
-                    (actual - expected).abs() <= 1e-9 * expected.abs().max(1.0),
-                    "len_s={len_s} len_t={len_t}: expected {expected}, got {actual}\ns={s:?}\nt={t:?}"
-                );
+                for window in [None, Some(0), Some(1), Some(2), Some(5), Some(usize::MAX)] {
+                    let mut dtw = Dtw::euclidean();
+                    if let Some(window) = window {
+                        dtw = dtw.with_window(window);
+                    }
+                    let band = window.map_or(usize::MAX, |w| w.max(len_s.abs_diff(len_t)));
+                    let expected = reference_euclidean(&s, &t, band);
+                    let actual = dtw.distance(&s, &t);
+                    assert!(
+                        (actual - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+                        "len_s={len_s} len_t={len_t} window={window:?}: expected {expected}, got {actual}\ns={s:?}\nt={t:?}"
+                    );
+                    for max_distance in [actual / 2.0, actual * 2.0] {
+                        dtw.max_distance = Some(max_distance);
+                        let expected = actual.min(max_distance);
+                        assert!(
+                            (dtw.distance(&s, &t) - expected).abs() <= 1e-9 * expected.max(1.0),
+                            "len_s={len_s} len_t={len_t} window={window:?} max_distance={max_distance}"
+                        );
+                    }
+                }
             }
         }
+    }
+
+    /// Every path visits every point, so there's none for a series with a NaN.
+    #[test]
+    fn nan_values() {
+        let dtw = Dtw::euclidean();
+        let t = &[0.0, 1.0, 2.0];
+        assert_eq!(dtw.distance(&[0.0, 1.0, f64::NAN], t), f64::INFINITY);
+        assert_eq!(dtw.distance(&[f64::NAN, 1.0, 2.0], t), f64::INFINITY);
+        assert_eq!(dtw.distance(&[0.0, f64::NAN, 2.0], t), f64::INFINITY);
     }
 
     /// A window at least as wide as the longer series must give the same answer as
