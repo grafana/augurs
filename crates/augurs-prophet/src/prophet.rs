@@ -294,16 +294,16 @@ impl<O> Prophet<O> {
         };
 
         if uncertainty {
-            self.predict_uncertainty(
-                &df,
-                &features,
-                &self.param_draws(params),
-                &regressor_draws,
+            let draws = self.param_draws(params);
+            let sim = predict::Simulation {
+                df: &df,
+                features: &features,
+                draws: &draws,
+                regressor_draws: &regressor_draws,
                 changepoints_t,
-                &mut yhat,
-                &mut trend,
-                scales.y_scale,
-            )?;
+                y_scale: scales.y_scale,
+            };
+            self.predict_uncertainty(&sim, &mut yhat, &mut trend)?;
         }
 
         Ok(Predictions {

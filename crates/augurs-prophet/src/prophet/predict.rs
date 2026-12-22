@@ -132,6 +132,20 @@ pub enum IncludeHistory {
     No,
 }
 
+/// What [`Prophet::simulate`] simulates from.
+#[derive(Clone, Copy)]
+pub(super) struct Simulation<'a> {
+    pub(super) df: &'a ProcessedData,
+    pub(super) features: &'a Features,
+    /// The parameters to simulate from: the fitted ones, or the MCMC draws.
+    pub(super) draws: &'a [OptimizedParams],
+    /// The draws of each regressor forecast by its own model. The `s`th
+    /// simulation uses each one's `s`th draw, wrapping around.
+    pub(super) regressor_draws: &'a [RegressorDraws],
+    pub(super) changepoints_t: &'a [f64],
+    pub(super) y_scale: f64,
+}
+
 impl<O> Prophet<O> {
     /// Predict trend.
     pub(super) fn predict_trend(
@@ -477,22 +491,15 @@ impl<O> Prophet<O> {
 
     /// Set the intervals of `yhat` and the trend, from `uncertainty_samples`
     /// simulations of the posterior predictive distribution, as Prophet does.
-    ///
-    /// `draws` are the parameters to simulate from: the fitted ones, or the
-    /// MCMC draws; see [`Prophet::simulate`]. Each simulation uses the next of
-    /// `regressor_draws`' draws of each regressor forecast by its own model.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn predict_uncertainty(
         &self,
-        df: &ProcessedData,
-        features: &Features,
-        draws: &[OptimizedParams],
-        regressor_draws: &[RegressorDraws],
-        changepoints_t: &[f64],
+        sim: &Simulation<'_>,
         yhat: &mut FeaturePrediction,
         trend: &mut FeaturePrediction,
-        y_scale: f64,
     ) -> Result<(), Error> {
+        let Simulation {
+            df, draws, y_scale, ..
+        } = *sim;
         let width = *self.opts.interval_width;
         let lower_p = 100.0 * (1.0 - width) / 2.0;
         let upper_p = 100.0 * (1.0 + width) / 2.0;
@@ -531,20 +538,10 @@ impl<O> Prophet<O> {
         if !sampled.is_empty() {
             let mut yhat_bounds = Bounds::new(lower_p, upper_p);
             let mut trend_bounds = Bounds::new(lower_p, upper_p);
-            self.simulate(
-                df,
-                features,
-                draws,
-                regressor_draws,
-                changepoints_t,
-                y_scale,
-                &sampled,
-                |i, yhat_samples, trend_samples| {
-                    (yhat_lower[i], yhat_upper[i]) = yhat_bounds.next(yhat_samples, yhat.point[i]);
-                    (trend_lower[i], trend_upper[i]) =
-                        trend_bounds.next(trend_samples, trend.point[i]);
-                },
-            )?;
+            self.simulate(sim, &sampled, |i, yhat_samples, trend_samples| {
+                (yhat_lower[i], yhat_upper[i]) = yhat_bounds.next(yhat_samples, yhat.point[i]);
+                (trend_lower[i], trend_upper[i]) = trend_bounds.next(trend_samples, trend.point[i]);
+            })?;
         }
 
         yhat.lower = Some(yhat_lower);
@@ -575,20 +572,19 @@ impl<O> Prophet<O> {
         let n = df.t.len();
         let n_samples = self.samples_per_draw(draws.len()) * draws.len();
         let mut out = vec![0.0; n * n_samples];
-        self.simulate(
-            &df,
-            &features,
-            &draws,
-            &[],
+        let sim = Simulation {
+            df: &df,
+            features: &features,
+            draws: &draws,
+            regressor_draws: &[],
             changepoints_t,
-            scales.y_scale,
-            &(0..n).collect_vec(),
-            |i, yhat_samples, _| {
-                for (s, &v) in yhat_samples.iter().enumerate() {
-                    out[s * n + i] = v;
-                }
-            },
-        )?;
+            y_scale: scales.y_scale,
+        };
+        self.simulate(&sim, &(0..n).collect_vec(), |i, yhat_samples, _| {
+            for (s, &v) in yhat_samples.iter().enumerate() {
+                out[s * n + i] = v;
+            }
+        })?;
         Ok((out, n_samples))
     }
 
@@ -613,27 +609,27 @@ impl<O> Prophet<O> {
             .max(1)
     }
 
-    /// Simulate `yhat` and the trend at `rows` of `df` from the posterior
+    /// Simulate `yhat` and the trend at `rows` of `sim.df` from the posterior
     /// predictive distribution, calling `sink` with each row and its samples
     /// of each.
     ///
-    /// Each of `draws`, the parameters to simulate from, is simulated
-    /// [`Prophet::samples_per_draw`] times. So, as in Prophet, each draw is
-    /// simulated at least once, even with fewer `uncertainty_samples` than
-    /// draws. The `s`th simulation uses the `s`th draw, wrapping around, of
-    /// each of `regressor_draws`.
-    #[allow(clippy::too_many_arguments)]
+    /// Each of `sim.draws` is simulated [`Prophet::samples_per_draw`] times.
+    /// So, as in Prophet, each draw is simulated at least once, even with
+    /// fewer `uncertainty_samples` than draws.
     fn simulate(
         &self,
-        df: &ProcessedData,
-        features: &Features,
-        draws: &[OptimizedParams],
-        regressor_draws: &[RegressorDraws],
-        changepoints_t: &[f64],
-        y_scale: f64,
+        sim: &Simulation<'_>,
         rows: &[usize],
         mut sink: impl FnMut(usize, &mut [f64], &mut [f64]),
     ) -> Result<(), Error> {
+        let Simulation {
+            df,
+            features,
+            draws,
+            regressor_draws,
+            changepoints_t,
+            y_scale,
+        } = *sim;
         let per_draw = self.samples_per_draw(draws.len());
         let n_samples = per_draw * draws.len();
         let t_max = df.t.iter().copied().nanmax(true);
