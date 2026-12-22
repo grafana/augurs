@@ -610,6 +610,56 @@ mod test_seasonal {
         }
     }
 
+    /// The features are accurate for high orders and dates far from the
+    /// epoch, whether or not the period is a whole number of seconds.
+    #[test]
+    fn fourier_series_accuracy() {
+        use std::f64::consts::TAU;
+        let ds: Vec<TimestampSeconds> = (0..90 * 288).map(|i| 1_700_000_000 + i * 300).collect();
+        let order = 50;
+        let max_angle = *ds.last().unwrap() as f64 / 86400.0 * TAU;
+        // With a whole number of seconds per period the angle is reduced
+        // exactly, so order `k` is accurate to about `k` ulps. Otherwise it
+        // inherits `k` times the rounding error of the unreduced angle,
+        // as computing it directly would.
+        /// The exact angle of order `k` at a date.
+        type Angle = fn(i64, TimestampSeconds) -> f64;
+        let cases: [(f64, Angle, f64); 2] = [
+            (
+                1.0,
+                |k, ds| TAU * (k * ds).rem_euclid(86400) as f64 / 86400.0,
+                8.0 * f64::EPSILON,
+            ),
+            (
+                1.0 / 7.0,
+                |k, ds| (ds as f64 / 86400.0 * 7.0 * TAU) * k as f64,
+                8.0 * f64::EPSILON * 7.0 * max_angle,
+            ),
+        ];
+        for (period, angle, tolerance) in cases {
+            let mat = Prophet::<()>::fourier_series(
+                &ds,
+                period.try_into().unwrap(),
+                order.try_into().unwrap(),
+            );
+            for (k, pair) in mat.chunks(2).enumerate() {
+                let k = k as i64 + 1;
+                let tolerance = k as f64 * tolerance;
+                for (i, &ds) in ds.iter().enumerate() {
+                    let angle = angle(k, ds);
+                    assert!(
+                        (pair[0][i] - angle.sin()).abs() < tolerance,
+                        "period {period}, sin, order {k}, {i}"
+                    );
+                    assert!(
+                        (pair[1][i] - angle.cos()).abs() < tolerance,
+                        "period {period}, cos, order {k}, {i}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn fourier_series_yearly() {
         let data = daily_univariate_ts();
@@ -806,11 +856,18 @@ mod test_custom_seasonal {
             })
             .collect_vec();
         // Check that each of the condition features is zero everywhere except
-        // where the condition column is true.
-        for (_, condition_feature) in condition_features {
+        // where the condition column is true. (Sines can be zero there too,
+        // at the start of each period.)
+        for (name, condition_feature) in condition_features {
             assert_eq!(condition_col.len(), condition_feature.len());
+            let is_cos = matches!(name, FeatureName::Seasonality { _id, .. } if _id % 2 == 0);
             for (cond, f) in condition_col.iter().zip(condition_feature) {
-                assert_eq!(*f != 0.0, *cond);
+                if !cond {
+                    assert_eq!(*f, 0.0);
+                } else if is_cos {
+                    // Cosines are never exactly zero at these dates.
+                    assert_ne!(*f, 0.0);
+                }
             }
         }
     }
