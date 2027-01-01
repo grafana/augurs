@@ -21,7 +21,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        uses: moonrepo/setup-rust@b64bf16f30cb14b28815805a8e5006745f32b2cf # v1.3.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        uses: moonrepo/setup-rust@b64bf16f30cb14b28815805a8e5006745f32b2cf # v1.3.1
         with:
           bins: cargo-nextest,just
         env:
@@ -63,7 +63,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        uses: moonrepo/setup-rust@b64bf16f30cb14b28815805a8e5006745f32b2cf # v1.3.1
         with:
           bins: cargo-nextest,just
         env:
@@ -82,7 +82,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        uses: moonrepo/setup-rust@b64bf16f30cb14b28815805a8e5006745f32b2cf # v1.3.1
         with:
           bins: cargo-nextest,just,mdbook
         env:
@@ -112,7 +112,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        uses: moonrepo/setup-rust@b64bf16f30cb14b28815805a8e5006745f32b2cf # v1.3.1
         with:
           components: rustfmt
         env:
@@ -131,7 +131,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        uses: moonrepo/setup-rust@b64bf16f30cb14b28815805a8e5006745f32b2cf # v1.3.1
         with:
           components: clippy
         env:
